@@ -8,6 +8,7 @@
 #include "interrupts.hpp"
 #include "lib.hpp"
 #include "memory.hpp"
+#include "poformat.hpp"
 #include "types.hpp"
 #include "vmm.hpp"
 
@@ -23,8 +24,9 @@ constexpr u64 USER_MIN_BASE = 0x0000010000000000ULL;  // 1 TiB
 constexpr u64 USER_STACK_TOP = 0x0000020000000000ULL; // 2 TiB
 constexpr usize USER_STACK_PAGES = 16;
 constexpr u32 MAX_USER_FRAMES = 1024;
-constexpr u32 MAX_USER_RANGES = 32;
+constexpr u32 MAX_USER_RANGES = 64;
 constexpr usize MAX_IMAGE_BYTES = 8ULL * 1024 * 1024;
+constexpr u32 MAX_PO_IMAGES = 16;
 constexpr usize MAX_WRITE_BYTES = 255;
 // NX is off until the kernel's own page tables are audited for bit 63. The
 // loader still rejects W+X segments, but writable pages are executable.
@@ -48,6 +50,7 @@ struct UserSpace {
     bool map_page(u64, u64, u64);
     void add_range(u64, u64, bool);
     bool contains(u64, u64) const;
+    bool overlaps(u64, u64) const;
     void release();
 };
 
@@ -186,6 +189,20 @@ bool UserSpace::contains(u64 address, u64 length) const
     return false;
 }
 
+bool UserSpace::overlaps(u64 start, u64 end) const
+{
+    if (end <= start) {
+        return true;
+    }
+    for (u32 index = 0; index < range_count; ++index) {
+        const Range& range = ranges[index];
+        if (start < range.end && range.start < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void UserSpace::release()
 {
     for (u32 index = 0; index < frame_count; ++index) {
@@ -196,8 +213,7 @@ void UserSpace::release()
     pml4_phys = 0;
 }
 
-bool load_image(const cuformat::Image& image, UserSpace& space, u64& entry,
-                u64& stack)
+bool load_segments(const cuformat::Image& image, UserSpace& space, u64& entry)
 {
     for (u32 index = 0; index < image.segment_count; ++index) {
         const cuformat::Segment& segment = image.segments[index];
@@ -218,6 +234,15 @@ bool load_image(const cuformat::Image& image, UserSpace& space, u64& entry,
             end >= USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE) {
             console::printf("run: segment %u overlaps the user stack\n",
                             static_cast<unsigned int>(index));
+            return false;
+        }
+        if (space.overlaps(segment.vaddr, end)) {
+            console::printf("run: segment %u overlaps another image\n",
+                            static_cast<unsigned int>(index));
+            return false;
+        }
+        if (space.range_count >= MAX_USER_RANGES) {
+            console::write("run: too many user ranges\n");
             return false;
         }
         const u64 pages = (segment.mem_size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -253,8 +278,17 @@ bool load_image(const cuformat::Image& image, UserSpace& space, u64& entry,
         }
         space.add_range(segment.vaddr, end, true);
     }
+    entry = image.entry_address;
+    return true;
+}
 
+bool map_user_stack(UserSpace& space, u64& stack)
+{
     const u64 stack_base = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+    if (space.overlaps(stack_base, USER_STACK_TOP)) {
+        console::write("run: user stack range is already occupied\n");
+        return false;
+    }
     for (usize page = 0; page < USER_STACK_PAGES; ++page) {
         const u64 physical = space.alloc_frame();
         if (physical == 0) {
@@ -272,9 +306,97 @@ bool load_image(const cuformat::Image& image, UserSpace& space, u64& entry,
         }
     }
     space.add_range(stack_base, USER_STACK_TOP, true);
-
-    entry = image.entry_address;
     stack = USER_STACK_TOP - 16;
+    return true;
+}
+
+cuformat::Image g_po_images[MAX_PO_IMAGES];
+u32 g_po_image_count = 0;
+
+void release_po_images()
+{
+    for (u32 index = 0; index < g_po_image_count; ++index) {
+        cuformat::release(g_po_images[index]);
+    }
+    g_po_image_count = 0;
+}
+
+bool load_cuex_member(const u8* blob, usize size, UserSpace& space, u64& entry)
+{
+    if (g_po_image_count >= MAX_PO_IMAGES) {
+        console::write("run: too many Po images\n");
+        return false;
+    }
+    cuformat::Image& image = g_po_images[g_po_image_count];
+    const char* error = nullptr;
+    if (!cuformat::load(blob, size, image, &error)) {
+        console::printf("run: %s\n", error != nullptr ? error : "bad CuEx member");
+        return false;
+    }
+    u64 image_entry = 0;
+    if (!load_segments(image, space, image_entry)) {
+        cuformat::release(image);
+        return false;
+    }
+    g_po_image_count++;
+    entry = image_entry;
+    return true;
+}
+
+bool load_po_package(const u8* blob, usize size, UserSpace& space, u32 depth,
+                     bool want_entry, u64& entry)
+{
+    if (depth > poformat::MAX_DEPTH) {
+        console::write("run: Po nesting limit exceeded\n");
+        return false;
+    }
+    poformat::Package package;
+    if (!poformat::parse(blob, size, package)) {
+        console::printf("run: %s\n", poformat::last_error());
+        return false;
+    }
+    if (want_entry && package.kind == poformat::KIND_PODL) {
+        console::write("run: PoDL has no entry point\n");
+        return false;
+    }
+
+    bool entry_found = false;
+    for (u32 index = 0; index < package.member_count; ++index) {
+        const poformat::Member& member = package.members[index];
+        const bool is_entry = package.kind == poformat::KIND_POEX &&
+                              index == package.entry_index;
+        if (member.kind == poformat::MEMBER_CUEX) {
+            u64 member_entry = 0;
+            if (!load_cuex_member(member.data,
+                                  static_cast<usize>(member.size),
+                                  space, member_entry)) {
+                return false;
+            }
+            if (is_entry) {
+                entry = member_entry;
+                entry_found = true;
+            }
+        } else if (member.kind == poformat::MEMBER_POEX ||
+                   member.kind == poformat::MEMBER_PODL) {
+            u64 nested_entry = 0;
+            if (!load_po_package(member.data,
+                                 static_cast<usize>(member.size), space,
+                                 depth + 1, is_entry, nested_entry)) {
+                return false;
+            }
+            if (is_entry) {
+                entry = nested_entry;
+                entry_found = true;
+            }
+        } else {
+            console::write("run: CuDL members are not supported yet\n");
+            return false;
+        }
+    }
+    if (package.kind == poformat::KIND_POEX && !entry_found) {
+        console::write("run: PoEx entry was not loaded\n");
+        return false;
+    }
     return true;
 }
 
@@ -336,26 +458,38 @@ bool load_and_run(const char* path)
         return false;
     }
 
-    cuformat::Image image;
-    const char* error = nullptr;
-    if (!cuformat::load(blob, size, image, &error)) {
-        console::printf("run: %s\n", error != nullptr ? error : "bad image");
+    const bool is_poex = size >= 4 && memcmp(blob, "PoEx", 4) == 0;
+    const bool is_podl = size >= 4 && memcmp(blob, "PoDL", 4) == 0;
+    if (is_podl) {
+        console::write("run: PoDL has no entry point\n");
         heap::deallocate(blob);
         return false;
     }
-    heap::deallocate(blob);
 
     g_faulted = false;
+    release_po_images();
     if (!g_space.create()) {
         console::write("run: cannot create the user address space\n");
-        cuformat::release(image);
+        heap::deallocate(blob);
         return false;
     }
     u64 entry = 0;
     u64 stack = 0;
-    if (!load_image(image, g_space, entry, stack)) {
+    bool loaded = false;
+    if (is_poex) {
+        loaded = load_po_package(blob, size, g_space, 0, true, entry);
+    } else {
+        loaded = load_cuex_member(blob, size, g_space, entry);
+    }
+    heap::deallocate(blob);
+    if (!loaded) {
         g_space.release();
-        cuformat::release(image);
+        release_po_images();
+        return false;
+    }
+    if (!map_user_stack(g_space, stack)) {
+        g_space.release();
+        release_po_images();
         return false;
     }
 
@@ -373,7 +507,7 @@ bool load_and_run(const char* path)
     }
 
     g_space.release();
-    cuformat::release(image);
+    release_po_images();
     return true;
 }
 

@@ -73,6 +73,7 @@ COMMON_SOURCES = (
     "common/sha256.cpp",
     "common/cupack.cpp",
     "common/bundle.cpp",
+    "common/poformat.cpp",
 )
 AMD64_SOURCES = (
     "module_loader.cpp",
