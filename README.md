@@ -17,6 +17,42 @@ bootable ISO images for each. The AArch64 kernel is written for
 `aarch64-unknown-none-elf`. The build emits a Linux-style Image that QEMU
 boots with the device tree pointer in `x0`, plus an ELF for symbols and maps.
 
+## Beta v1 modularization (0.3.0B)
+
+Beta v1 splits the project into three sibling Git repositories:
+
+- `CuKernel` — core only: boot, arch primitives, boot memory, CuKM/CuMB
+  loading, service registry, capabilities, module lifecycle, early log,
+  panic and syscall entry.
+- `CuKernel-Standard-Modules` — the 19 standard modules, built as fixed-slot
+  CuKM images (`sdk/`, `tools/build.py`, `module.json` per module).
+- `CuKernel-Standard-Modules-Attack-Test` — robustness, fault-injection and
+  fuzz cases; expected outcomes are clean rejection or Rescue.
+
+AMD64 modules load from the embedded CuMB bundle into 8 MiB slots at
+`0xFFFFFFFFD0000000`. The bundle, CuKM headers and members are SHA-256
+checked; segments are mapped RX/R/RW/NX and W+X images are rejected. The
+SDK C ABI is documented in [`docs/MODULE_ABI.md`](docs/MODULE_ABI.md) and the
+fixed-base profile in [`other/CuFormats/SPEC.md`](other/CuFormats/SPEC.md).
+
+Current B1 progress:
+
+- `cu.hello` — runtime probe and service/lifecycle test.
+- `cu.memory` — owns the 64 MiB AMD64 kernel heap; the core keeps only a small
+  boot heap for module loading and rebinds `heap::` after `cu.memory` starts.
+- PoEx/PoDL user packages — recursive nested CuEx containers with per-member
+  SHA-256, unique names, overlap/stack checks and a four-level depth limit.
+  PoDL packages libraries into the same user address space; CuDL relocations
+  and symbol binding remain a later loader milestone.
+
+Build with the sibling module repository:
+
+```sh
+python build.py --modules ..\CuKernel-Standard-Modules --test
+python build.py --test-uefi
+python build.py --arch aarch64 --test
+```
+
 ## Current status
 
 Verified in QEMU 6.2.0 with a 256 MiB PC using SeaBIOS and EDK2:
