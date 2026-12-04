@@ -8,6 +8,7 @@
 #include "keyboard.hpp"
 #include "lib.hpp"
 #include "memory.hpp"
+#include "module.hpp"
 #include "net.hpp"
 #include "reload.hpp"
 #include "serial.hpp"
@@ -208,6 +209,7 @@ bool g_displayed_valid[MAX_LOG_ROWS];
 // Forward declarations for helpers used across the command table.
 void command_help(JobContext&, const char*);
 void command_info(JobContext&, const char*);
+void command_list_modules(JobContext&, const char*);
 void command_memory(JobContext&, const char*);
 void command_virtual_memory(JobContext&, const char*);
 void command_heap(JobContext&, const char*);
@@ -267,6 +269,7 @@ void execute_line(JobContext&, char*);
 const CommandEntry COMMANDS[] = {
     {"Help", "help", false, command_help},
     {"SystemInfo", "info", false, command_info},
+    {"ListModules", "modules", false, command_list_modules},
     {"MemoryInfo", "mem", false, command_memory},
     {"VirtualMemory", "vm", false, command_virtual_memory},
     {"HeapInfo", "heap", false, command_heap},
@@ -1217,6 +1220,12 @@ void command_info(JobContext& context, const char*)
               static_cast<unsigned long long>(cpu_idle_stack_top()));
     ctx_print(context, "timer          : %u Hz\n", timer::frequency());
     ctx_print(context, "threads        : %u\n", thread::thread_count());
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_list_modules(JobContext& context, const char*)
+{
+    module::list();
     context.severity = severity_max(context.severity, Severity::Info);
 }
 

@@ -94,6 +94,30 @@ cpu_read_cr3:
     mov rax, cr3
     ret
 
+; Enables EFER.NXE when CPUID reports NX support. Returns 1 on success.
+global cpu_enable_nx
+cpu_enable_nx:
+    push rbx
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb .no_nx
+    mov eax, 0x80000001
+    cpuid
+    test edx, 0x00100000
+    jz .no_nx
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 0x00000800
+    wrmsr
+    mov eax, 1
+    pop rbx
+    ret
+.no_nx:
+    xor eax, eax
+    pop rbx
+    ret
+
 global cpu_write_cr3
 cpu_write_cr3:
     mov cr3, rdi

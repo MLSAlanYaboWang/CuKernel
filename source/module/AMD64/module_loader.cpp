@@ -1,0 +1,418 @@
+#include "module.hpp"
+
+#include "bundle.hpp"
+#include "console.hpp"
+#include "cupack.hpp"
+#include "heap.hpp"
+#include "lib.hpp"
+#include "memory.hpp"
+#include "panic.hpp"
+#include "timer.hpp"
+#include "vmm.hpp"
+
+#include "cu/abi.h"
+#include "cu/capability.h"
+#include "cu/kernel.h"
+#include "cu/module.h"
+#include "cu/module_format.h"
+#include "cu/service.h"
+#include "cu/snapshot.h"
+
+extern "C" cu::u8 cu_module_bundle_start[];
+extern "C" cu::u8 cu_module_bundle_end[];
+
+namespace cu {
+namespace module {
+
+namespace {
+
+constexpr u32 MAX_SERVICES = 64;
+
+Info g_modules[CU_MODULE_SLOT_COUNT];
+u32 g_module_count = 0;
+u32 g_current_id = 0;
+u64 g_current_capabilities = 0;
+
+CuService g_services[MAX_SERVICES];
+u32 g_service_count = 0;
+
+CuKernelApi g_api;
+
+void api_log(CuU32 level, const char* message)
+{
+    (void)level;
+    console::write("[mod] ");
+    console::write(message != nullptr ? message : "(null)");
+    console::put('\n');
+}
+
+void* api_alloc(CuU64 size, CuU64 alignment)
+{
+    if (size == 0 || alignment > 16) {
+        return nullptr;
+    }
+    return heap::allocate(static_cast<usize>(size));
+}
+
+void api_free(void* pointer)
+{
+    heap::deallocate(pointer);
+}
+
+CuI32 api_service_publish(const CuService* service)
+{
+    if (service == nullptr || service->name == nullptr ||
+        service->struct_size < sizeof(CuService) || service->vtable == nullptr) {
+        return CU_ERR_INVALID;
+    }
+    for (u32 index = 0; index < g_service_count; ++index) {
+        if (strcmp(g_services[index].name, service->name) == 0) {
+            return CU_ERR_BUSY;
+        }
+    }
+    if (g_service_count >= MAX_SERVICES) {
+        return CU_ERR_NOMEM;
+    }
+    CuService& slot = g_services[g_service_count++];
+    slot = *service;
+    slot.owner_module = g_current_id;
+    slot.refcount = 1;
+    return CU_OK;
+}
+
+CuI32 api_service_lookup(const char* name, CuU16 major, CuU16 minor,
+                         CuService* out)
+{
+    if (name == nullptr || out == nullptr) {
+        return CU_ERR_INVALID;
+    }
+    for (u32 index = 0; index < g_service_count; ++index) {
+        CuService& service = g_services[index];
+        if (strcmp(service.name, name) != 0) {
+            continue;
+        }
+        if (service.abi_major != major || service.abi_minor < minor) {
+            return CU_ERR_ABI;
+        }
+        service.refcount++;
+        *out = service;
+        return CU_OK;
+    }
+    return CU_ERR_INVALID;
+}
+
+void api_service_unref(CuService* service)
+{
+    if (service == nullptr) {
+        return;
+    }
+    for (u32 index = 0; index < g_service_count; ++index) {
+        if (strcmp(g_services[index].name, service->name) == 0) {
+            if (g_services[index].refcount != 0) {
+                g_services[index].refcount--;
+            }
+            return;
+        }
+    }
+}
+
+CuU32 api_cpu_id()
+{
+    return 0;
+}
+
+CuU64 api_ticks()
+{
+    return timer::ticks();
+}
+
+CuCapability api_capabilities()
+{
+    return g_current_capabilities;
+}
+
+[[noreturn]] void api_panic(const char* message)
+{
+    cu::panic("%s", message != nullptr ? message : "module panic");
+}
+
+CuI32 api_snapshot_register(const CuSnapshotProvider*)
+{
+    return CU_ERR_UNSUPPORTED;
+}
+
+CuI32 api_snapshot_unregister(const char*)
+{
+    return CU_ERR_UNSUPPORTED;
+}
+
+void remove_services_for_module(u32 module_id)
+{
+    u32 write = 0;
+    for (u32 read = 0; read < g_service_count; ++read) {
+        if (g_services[read].owner_module != module_id) {
+            if (write != read) {
+                g_services[write] = g_services[read];
+            }
+            ++write;
+        }
+    }
+    g_service_count = write;
+}
+
+bool module_loaded(const char* name)
+{
+    for (u32 index = 0; index < g_module_count; ++index) {
+        if (strcmp(g_modules[index].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void unmap_module(const cupack::ModuleView& module)
+{
+    for (u32 index = 0; index < module.segment_count; ++index) {
+        const cupack::SegmentView& segment = module.segments[index];
+        const u64 pages = (segment.mem_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (u64 page = 0; page < pages; ++page) {
+            const u64 address = segment.vaddr + page * PAGE_SIZE;
+            u64 physical = 0;
+            if (vmm::translate(address, physical)) {
+                vmm::unmap_page(address);
+                memory::release_frame(physical);
+            }
+        }
+    }
+}
+
+bool map_module(const cupack::ModuleView& module)
+{
+    // Map writable first: the loader must copy segment bytes into the slot
+    // even when the final permission is read-only (CR0.WP may be set by the
+    // UEFI firmware path).  Final permissions are installed after the copy.
+    for (u32 index = 0; index < module.segment_count; ++index) {
+        const cupack::SegmentView& segment = module.segments[index];
+        const u64 pages = (segment.mem_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (u64 page = 0; page < pages; ++page) {
+            const u64 physical = memory::allocate_frame();
+            if (physical == 0) {
+                unmap_module(module);
+                return false;
+            }
+            const u64 temporary_flags = vmm::PAGE_PRESENT | vmm::PAGE_WRITABLE;
+            if (!vmm::map_page(segment.vaddr + page * PAGE_SIZE, physical,
+                               temporary_flags)) {
+                memory::release_frame(physical);
+                unmap_module(module);
+                return false;
+            }
+        }
+        u8* destination = reinterpret_cast<u8*>(
+            static_cast<uptr>(segment.vaddr));
+        if (segment.file_size != 0) {
+            memcpy(destination, segment.data, static_cast<usize>(segment.file_size));
+        }
+        if (segment.mem_size > segment.file_size) {
+            memset(destination + segment.file_size, 0,
+                   static_cast<usize>(segment.mem_size - segment.file_size));
+        }
+    }
+
+    for (u32 index = 0; index < module.segment_count; ++index) {
+        const cupack::SegmentView& segment = module.segments[index];
+        u64 final_flags = vmm::PAGE_PRESENT;
+        if ((segment.flags & CU_SEGMENT_WRITE) != 0) {
+            final_flags |= vmm::PAGE_WRITABLE;
+        }
+        if ((segment.flags & CU_SEGMENT_EXEC) == 0 && vmm::nx_enabled()) {
+            final_flags |= vmm::PAGE_NO_EXECUTE;
+        }
+        const u64 pages = (segment.mem_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (u64 page = 0; page < pages; ++page) {
+            const u64 address = segment.vaddr + page * PAGE_SIZE;
+            u64 physical = 0;
+            if (!vmm::translate(address, physical) ||
+                !vmm::map_page(address, physical, final_flags)) {
+                unmap_module(module);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool check_descriptor(const CuModuleDescriptor& descriptor,
+                      const cupack::ModuleView& module)
+{
+    if (descriptor.struct_size < sizeof(CuModuleDescriptor)) {
+        console::write("descriptor is too small\n");
+        return false;
+    }
+    if (descriptor.abi_major != CU_ABI_MAJOR) {
+        console::write("descriptor ABI mismatch\n");
+        return false;
+    }
+    if (descriptor.name == nullptr ||
+        strcmp(descriptor.name, module.name) != 0) {
+        console::write("descriptor name mismatch\n");
+        return false;
+    }
+    if ((descriptor.capabilities & ~module.capability_mask) != 0) {
+        console::write("descriptor requests an ungranted capability\n");
+        return false;
+    }
+    if (descriptor.init == nullptr) {
+        console::write("descriptor has no init callback\n");
+        return false;
+    }
+    for (u32 index = 0; index < descriptor.dependency_count; ++index) {
+        if (descriptor.dependencies == nullptr ||
+            descriptor.dependencies[index] == nullptr ||
+            !module_loaded(descriptor.dependencies[index])) {
+            console::write("unresolved module dependency\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool load_one(const bundle::Entry& entry)
+{
+    const cupack::ModuleView& module = entry.module;
+    if (!map_module(module)) {
+        console::write("segment mapping failed\n");
+        return false;
+    }
+
+    g_current_id = g_module_count;
+    g_current_capabilities = module.capability_mask;
+    CuModuleSelf self = {
+        sizeof(CuModuleSelf),
+        g_module_count,
+        module.name,
+        module.header->image_base,
+        module.capability_mask,
+        nullptr,
+    };
+    using EntryPoint = const CuModuleDescriptor* (*)(const CuKernelApi*,
+                                                      CuModuleSelf*);
+    EntryPoint entry_point = reinterpret_cast<EntryPoint>(
+        static_cast<uptr>(module.header->entry_point));
+    const CuModuleDescriptor* descriptor = entry_point(&g_api, &self);
+    if (descriptor == nullptr) {
+        console::write("entry returned no descriptor\n");
+        unmap_module(module);
+        return false;
+    }
+    if (!check_descriptor(*descriptor, module)) {
+        unmap_module(module);
+        return false;
+    }
+    if (descriptor->init != nullptr && descriptor->init(&g_api, &self) != CU_OK) {
+        console::write("init failed\n");
+        unmap_module(module);
+        remove_services_for_module(g_current_id);
+        return false;
+    }
+    if (descriptor->start != nullptr && descriptor->start() != CU_OK) {
+        console::write("start failed\n");
+        if (descriptor->stop != nullptr) {
+            descriptor->stop();
+        }
+        if (descriptor->deinit != nullptr) {
+            descriptor->deinit();
+        }
+        remove_services_for_module(g_current_id);
+        unmap_module(module);
+        return false;
+    }
+
+    Info& info = g_modules[g_module_count];
+    info.id = g_module_count;
+    info.name = module.name;
+    info.version = module.version;
+    info.slot = entry.slot;
+    info.base = module.header->image_base;
+    info.capabilities = module.capability_mask;
+    info.started = true;
+    g_module_count++;
+    return true;
+}
+
+} // namespace
+
+bool initialize()
+{
+    const usize bundle_size = static_cast<usize>(
+        cu_module_bundle_end - cu_module_bundle_start);
+    if (bundle_size == 0) {
+        console::write("[warn] no embedded module bundle\n");
+        return true;
+    }
+
+    static bundle::View view;
+    if (!bundle::parse(cu_module_bundle_start, bundle_size, view)) {
+        console::printf("[warn] module bundle rejected: %s\n",
+                        bundle::last_error());
+        return false;
+    }
+
+    g_api.struct_size = sizeof(CuKernelApi);
+    g_api.abi_major = CU_ABI_MAJOR;
+    g_api.abi_minor = CU_ABI_MINOR;
+    g_api.log = api_log;
+    g_api.alloc = api_alloc;
+    g_api.free = api_free;
+    g_api.service_publish = api_service_publish;
+    g_api.service_lookup = api_service_lookup;
+    g_api.service_unref = api_service_unref;
+    g_api.cpu_id = api_cpu_id;
+    g_api.ticks = api_ticks;
+    g_api.capabilities = api_capabilities;
+    g_api.panic = api_panic;
+    g_api.snapshot_register = api_snapshot_register;
+    g_api.snapshot_unregister = api_snapshot_unregister;
+    for (usize index = 0; index < sizeof(g_api.reserved) / sizeof(g_api.reserved[0]);
+         ++index) {
+        g_api.reserved[index] = nullptr;
+    }
+
+    bool all_required = true;
+    for (u32 index = 0; index < view.count; ++index) {
+        const bundle::Entry& entry = view.entries[index];
+        if (!load_one(entry)) {
+            console::printf("[warn] module %s failed\n", entry.name);
+            if ((entry.flags & CU_MB_ENTRY_OPTIONAL) == 0) {
+                all_required = false;
+            }
+        }
+    }
+    return all_required;
+}
+
+u32 count()
+{
+    return g_module_count;
+}
+
+const Info* info(u32 index)
+{
+    return index < g_module_count ? &g_modules[index] : nullptr;
+}
+
+void list()
+{
+    console::printf("loaded modules: %u\n", g_module_count);
+    for (u32 index = 0; index < g_module_count; ++index) {
+        const Info& entry = g_modules[index];
+        console::printf("  %s %s slot=%u base=0x%llx caps=0x%llx\n",
+                        entry.name, entry.version,
+                        static_cast<unsigned int>(entry.slot),
+                        static_cast<unsigned long long>(entry.base),
+                        static_cast<unsigned long long>(entry.capabilities));
+    }
+}
+
+} // namespace module
+} // namespace cu

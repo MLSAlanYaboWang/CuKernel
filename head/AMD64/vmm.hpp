@@ -53,6 +53,9 @@ u64 unmap_range(u64, u64);
 bool translate(u64, u64&);
 bool is_mapped(u64);
 
+// True when EFER.NXE is active and PAGE_NO_EXECUTE is enforceable.
+bool nx_enabled();
+
 // Physical address of the active top-level table and the number of page-table
 // frames currently owned by this subsystem.
 u64 pml4_frame();

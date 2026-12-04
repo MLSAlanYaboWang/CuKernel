@@ -16,6 +16,7 @@ void cpu_pause();
 
 cu::u64 cpu_read_cr2();
 cu::u64 cpu_read_cr3();
+bool cpu_enable_nx();
 void cpu_write_cr3(cu::u64);
 void cpu_invlpg(cu::u64);
 

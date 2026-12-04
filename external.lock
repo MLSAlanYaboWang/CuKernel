@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "version": "0.3.0B",
+  "core_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "module_abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "slot_table": 1,
+  "repositories": {
+    "standard_modules": {
+      "tag": "v0.3.0B-b0",
+      "commit": "ff122357fb56cef458a19a54fe7d35da29f7b7df"
+    },
+    "attack_test": {
+      "tag": "v0.3.0B-b0",
+      "commit": "180092ad4fc99de9e3b7957c8f89fb101f2ffd96"
+    }
+  },
+  "module_bundle_sha256": "3eee6bfa31e7b67a56b77135f9b9221d13a75b0fe27247e26d268f1c29c1a8d2"
+}

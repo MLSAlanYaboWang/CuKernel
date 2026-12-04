@@ -1156,3 +1156,56 @@ stores them as fixed records. The two designs compose:
 `MXA-DRAFT.md` remains in this directory for the container-level details
 (probe path, block hashing, extraction containment) that a transport layer
 still needs.
+
+## 17. Beta v1 CuKM fixed-base profile and CuMB bundle
+
+The Beta v1 kernel loader implements a deliberately narrow, normative profile
+of the formats above.  The host writer (`tools/cutool`) and the kernel reader
+share the C structures in `sdk/include/cu/module_format.h`.
+
+### 17.1 CuKM v1 profile
+
+- Header: the 256-byte fixed layout in section 3.  `format_major = 1`,
+  `format_minor = 0`, `kind = 4`, `header_size = 256`, `flags = KERNEL`.
+- `pml4` module window: AMD64 slot base `0xFFFFFFFFD0000000`, 32 slots of
+  8 MiB.  `CuHeader.image_base` must equal `slot_base + slot * 8 MiB`, and
+  every segment must lie inside that slot.
+- `PIE` is not set and there are no relocations.  The loader rejects any
+  `reloc.tab` or relocation member.  A future minor profile may add
+  `RELATIVE64`; it is not valid in v1.
+- TOC entry size is 64 bytes; names are sorted UTF-8, NUL-terminated in the
+  string table.  Compression is 0 in v1.
+- Required members: `module.tab`, `capability.tab`, `binary/binary.tab`, and
+  one `binary/seg<N>.bin` member per segment.
+- `module.tab` is the 80-byte record in section 6.12.  `kernel_abi` must equal
+  1.  `load_symbol` names `cu_module_load`; the loader uses
+  `CuHeader.entry_point`, which must point into an executable segment.
+- `capability.tab` is a 32-byte record: magic `'CUCP'`, version 1, and a
+  64-bit capability mask.  The loader checks the module descriptor's
+  declared capabilities against this mask.
+- `binary/binary.tab` is a 16-byte header (`'CUBT'`, version 1, count,
+  40-byte entry size) followed by 40-byte segment records:
+  flags, name string offset, virtual address, file size, memory size, align.
+  Flags are READ=1, WRITE=2, EXEC=4, BSS=8.  W+X records are rejected.
+- The CuKM header digest is SHA-256 over the 256-byte header with
+  `header_digest` zeroed.  The enclosing CuMB entry carries SHA-256 over the
+  whole CuKM; v1 does not require per-member digests.
+
+### 17.2 CuMB bundle
+
+CuMB is the transport embedded in the kernel image.  It is not a CuPack
+container and is intentionally simpler than the earlier MXA draft.
+
+- Header: 128 bytes, magic `"CuMB"`, version 1, header size 128, entry size
+  128, TOC offset 128, total size.
+- Entry: 128 bytes: NUL-padded name (48 bytes), flags (1=required,
+  2=optional), slot, image offset, image size, SHA-256 of the image, reserved.
+- Images are 16-byte aligned and non-overlapping; names and slots are unique.
+  Every image is a complete CuKM and is validated before execution.
+- The kernel never executes directly from the bundle.  It maps each segment
+  into the module's fixed slot, applies final RX/R/RW/NX permissions after
+  copying, and only then calls `cu_module_load`.
+
+This profile is the loader contract for Beta v1.  Extending it requires a
+format-minor bump, a new `cutool verify` rule, and corresponding kernel
+validation; the loader rejects unknown versions and flags.

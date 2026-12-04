@@ -48,6 +48,12 @@ ISO_UEFI = ROOT / "binary" / "ISO" / "UEFI" / "CuKernel.iso"
 DATA_IMAGE = BUILD / "data.img"
 DATA_IMAGE_BYTES = 64 * 1024 * 1024
 
+SDK = ROOT / "sdk"
+CUTOOL = ROOT / "tools" / "cutool" / "cutool.py"
+MODULES_OUT = BUILD / "modules"
+MODULE_BUNDLE = BUILD / "module_bundle.bin"
+MODULE_BUNDLE_ASM = BUILD / "module_bundle.asm"
+
 AARCH64_BINARY = ROOT / "binary" / "AArch64"
 AARCH64_ELF = AARCH64_BINARY / "CuKernel.elf"
 AARCH64_MAP = AARCH64_BINARY / "CuKernel.map"
@@ -64,8 +70,12 @@ COMMON_SOURCES = (
     "thread.cpp",
     "net.cpp",
     "shell.cpp",
+    "common/sha256.cpp",
+    "common/cupack.cpp",
+    "common/bundle.cpp",
 )
 AMD64_SOURCES = (
+    "module_loader.cpp",
     "block.cpp",
     "console.cpp",
     "framebuffer.cpp",
@@ -108,6 +118,7 @@ AARCH64_SOURCES = (
     "gui.cpp",
     "kernel.cpp",
     "keyboard.cpp",
+    "module_loader.cpp",
     "net_platform.cpp",
     "panic.cpp",
     "reload.cpp",
@@ -190,6 +201,8 @@ AMD64_CPPFLAGS = [
     str(HEAD),
     "-I",
     str(HEAD / "AMD64"),
+    "-I",
+    str(SDK / "include"),
     "-D__CUKERNEL__",
 ]
 
@@ -219,6 +232,8 @@ AARCH64_CPPFLAGS = [
     str(HEAD),
     "-I",
     str(HEAD / "AArch64"),
+    "-I",
+    str(SDK / "include"),
     "-D__CUKERNEL__",
     "-D__CUKERNEL_AARCH64__",
 ]
@@ -352,6 +367,53 @@ def prepare_directories(architecture: str) -> None:
     else:
         AARCH64_BINARY.mkdir(parents=True, exist_ok=True)
     prepare_data_disk()
+
+
+def build_module_bundle(modules_path: Path) -> Path:
+    """Build the standard modules and pack them into the embedded CuMB."""
+    module_build = modules_path / "tools" / "build.py"
+    if not module_build.exists():
+        raise SystemExit(f"module build driver not found: {module_build}")
+    log(f"building standard modules from {modules_path}")
+    run([
+        sys.executable,
+        str(module_build),
+        "--kernel", str(ROOT),
+        "--out", str(MODULES_OUT),
+        "--arch", "amd64",
+        "--cutool", str(CUTOOL),
+    ])
+    manifest = MODULES_OUT / "bundle.json"
+    if not manifest.exists():
+        raise SystemExit(f"module bundle manifest not found: {manifest}")
+    run([
+        sys.executable,
+        str(CUTOOL),
+        "bundle",
+        "--manifest", str(manifest),
+        "-o", str(MODULE_BUNDLE),
+    ])
+    return MODULE_BUNDLE
+
+
+def assemble_bundle(nasm: Path) -> Path:
+    """Embed the CuMB blob into a read-only ELF section."""
+    bundle_text = str(MODULE_BUNDLE).replace("\\", "/")
+    MODULE_BUNDLE_ASM.write_text(
+        "BITS 64\n"
+        "section .rodata.module_bundle align=16\n"
+        "global cu_module_bundle_start\n"
+        "global cu_module_bundle_end\n"
+        "cu_module_bundle_start:\n"
+        f'incbin "{bundle_text}"\n'
+        "cu_module_bundle_end:\n",
+        encoding="utf-8",
+    )
+    target = OBJ / "module_bundle.asm.o"
+    log("ASM module_bundle.asm")
+    run([str(nasm), "-f", "elf64", "-Ox", str(MODULE_BUNDLE_ASM),
+         "-o", str(target)])
+    return target
 
 
 def compile_sources(
@@ -1077,7 +1139,8 @@ def build_aarch64_image(objcopy: Path) -> bytes:
     return payload
 
 
-def build(architecture: str = "amd64") -> None:
+def build(architecture: str = "amd64",
+          modules_path: Path | None = None) -> None:
     tool_paths = tools()
     log(f"arch   : {architecture}")
     log(f"clang++: {tool_paths['cxx']}")
@@ -1087,11 +1150,19 @@ def build(architecture: str = "amd64") -> None:
     log(f"objcopy: {tool_paths['objcopy']}")
 
     prepare_directories(architecture)
+
+    bundle_objects: list[Path] = []
+    if architecture == "amd64" and modules_path is not None:
+        build_module_bundle(modules_path)
+        bundle_objects.append(assemble_bundle(tool_paths["nasm"]))
+
     cpp_objects = compile_kernel(tool_paths["cxx"], architecture)
     asm_objects = assemble_module(
         tool_paths["nasm"], tool_paths["cxx"], architecture
     )
-    link_kernel(tool_paths["ld"], asm_objects + cpp_objects, architecture)
+    link_kernel(tool_paths["ld"],
+                asm_objects + cpp_objects + bundle_objects,
+                architecture)
 
     if architecture == "aarch64":
         payload = build_aarch64_image(tool_paths["objcopy"])
@@ -1177,6 +1248,7 @@ def run_qemu() -> int:
 SMOKE_COMMANDS = (
     b"help\n",
     b"info\n",
+    b"modules\n",
     b"mem\n",
     b"vm\n",
     b"heap\n",
@@ -1209,13 +1281,14 @@ PROMPT = b"CuShell ready"
 IDLE = b"[idle]"
 
 BIOS_REQUIREMENTS = [
-    "CuKernel 0.2.0",
+    "CuKernel 0.3.0",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
     "table frames :",
     "kernel virtual: 0xffffffff80100000 -> 0x100000",
+    "cu.hello 0.1.0 slot=0",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1247,11 +1320,12 @@ AHCI_REQUIREMENTS = BIOS_REQUIREMENTS + [
 UEFI_REQUIREMENTS = [
     "CuKernel UEFI loader",
     "framebuffer:",
-    "CuKernel 0.2.0",
+    "CuKernel 0.3.0",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
+    "cu.hello 0.1.0 slot=0",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1361,7 +1435,7 @@ def serial_smoke_test(
                 with output_lock:
                     reload_offset = len(output)
                 send(b"ReloadKernel\n")
-                if not wait_marker(b"CuKernel 0.2.0A", reload_offset, 30.0):
+                if not wait_marker(b"CuKernel 0.3.0B", reload_offset, 30.0):
                     failure = "reload did not start the new kernel"
                 elif not wait_marker(PROMPT, reload_offset, 30.0):
                     failure = "new kernel did not start the shell"
@@ -1745,7 +1819,7 @@ def test_uefi_iso() -> int:
 
 
 AARCH64_REQUIREMENTS = [
-    "CuKernel 0.2.0",
+    "CuKernel 0.3.0",
     "64-bit AArch64 kernel",
     "exception vectors",
     "Interrupts enabled",
@@ -1896,6 +1970,12 @@ def main() -> int:
         action="store_true",
         help="build then run the kernel hot-reload test",
     )
+    parser.add_argument(
+        "--modules",
+        type=Path,
+        default=None,
+        help="CuKernel-Standard-Modules repository (default: sibling repo)",
+    )
     parser.add_argument("--clean", action="store_true", help="remove build products")
     parser.add_argument(
         "--build-only", action="store_true", help="only build (the default)"
@@ -1906,7 +1986,12 @@ def main() -> int:
         clean()
         return 0
 
-    build(arguments.arch)
+    modules_path = arguments.modules
+    if modules_path is None:
+        candidate = ROOT.parent / "CuKernel-Standard-Modules"
+        if candidate.exists():
+            modules_path = candidate
+    build(arguments.arch, modules_path)
 
     if arguments.arch == "aarch64":
         if arguments.test_ahci or arguments.test_uefi or arguments.uefi:

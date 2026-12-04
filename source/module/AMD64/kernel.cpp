@@ -12,6 +12,7 @@
 #include "AMD64/lib.hpp"
 #include "AMD64/memory.hpp"
 #include "AMD64/mouse.hpp"
+#include "module.hpp"
 #include "net.hpp"
 #include "AMD64/panic.hpp"
 #include "AMD64/pic.hpp"
@@ -132,6 +133,13 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
                         static_cast<unsigned long long>(heap_stats.virtual_base),
                         static_cast<unsigned long long>(heap_stats.mapped_bytes / 1024),
                         static_cast<unsigned long long>(heap_stats.free_bytes / 1024));
+
+    if (!cu::module::initialize()) {
+        cu::console::write("[warn] one or more required modules failed\n");
+    }
+    cu::console::printf("[ok] modules: %u\n",
+                        static_cast<unsigned int>(cu::module::count()));
+    cu::module::list();
 
     cu::block::initialize(*boot_info);
     cu::console::printf("[ok] block devices: %u\n",

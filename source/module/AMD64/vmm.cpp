@@ -24,6 +24,7 @@ constexpr u64 TEST_PATTERN = 0x43554B45524E454CULL;
 u64* g_pml4 = nullptr;
 usize g_table_frames = 0;
 bool g_active = false;
+bool g_nx = false;
 
 usize pml4_index(u64 address)
 {
@@ -245,6 +246,8 @@ bool initialize(const BootInfo& boot_info)
     if (g_active) {
         return false;
     }
+
+    g_nx = cpu_enable_nx();
 
     u64* pml4 = allocate_table();
     u64* low_pdpt = allocate_table();
@@ -542,6 +545,11 @@ bool translate(u64 virtual_address, u64& physical_address)
     physical_address =
         (entry & PAGE_ADDRESS_MASK) + (virtual_address & OFFSET_MASK_4K);
     return true;
+}
+
+bool nx_enabled()
+{
+    return g_nx;
 }
 
 bool is_mapped(u64 virtual_address)
