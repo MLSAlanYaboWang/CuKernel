@@ -239,8 +239,10 @@ void command_rename_directory(JobContext&, const char*);
 void command_load_file(JobContext&, const char*);
 void command_store_file(JobContext&, const char*);
 void command_append_file(JobContext&, const char*);
+void command_hex_append(JobContext&, const char*);
 void command_show_file(JobContext&, const char*);
 void command_run(JobContext&, const char*);
+void command_run_image(JobContext&, const char*);
 void command_allocate_memory(JobContext&, const char*);
 void command_free_memory(JobContext&, const char*);
 void command_write_memory(JobContext&, const char*);
@@ -299,8 +301,10 @@ const CommandEntry COMMANDS[] = {
     {"LoadFile", nullptr, true, command_load_file},
     {"StoreFile", "write", true, command_store_file},
     {"AppendFile", "append", true, command_append_file},
+    {"HexAppend", "hexa", true, command_hex_append},
     {"ShowFile", "cat", true, command_show_file},
     {"Run", "run", true, command_run},
+    {"RunImage", "runimg", true, command_run_image},
     {"AllocateMemory", "malloc", false, command_allocate_memory},
     {"FreeMemory", "free", false, command_free_memory},
     {"WriteMemory", nullptr, false, command_write_memory},
@@ -1163,8 +1167,10 @@ void command_help(JobContext& context, const char*)
               "LoadFile                load a file into a memory handle\n"
               "StoreFile / write       overwrite a file with text\n"
               "AppendFile / append     append text to a file\n"
+              "HexAppend / hexa        append hex-encoded bytes to a file\n"
               "ShowFile / cat          print a file\n"
               "Run / run               run a CuEx image\n"
+              "RunImage <addr> <size>  run a preloaded CuEx/PoEx image\n"
               "AllocateMemory / malloc allocate a memory handle\n"
               "FreeMemory / free       free a memory handle\n"
               "WriteMemory             write hex bytes into a handle\n"
@@ -2503,6 +2509,92 @@ void command_append_file(JobContext& context, const char* argument)
     write_file(context, argument, true);
 }
 
+namespace {
+int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+} // namespace
+
+void command_hex_append(JobContext& context, const char* argument)
+{
+    char path_argument[PATH_CAPACITY];
+    char hex[LINE_CAPACITY];
+    const char* cursor = argument;
+    if (!next_token(cursor, path_argument, sizeof(path_argument))) {
+        ctx_error(context, "usage: HexAppend <path> <hex bytes>\n");
+        return;
+    }
+    trim_argument(cursor, hex, sizeof(hex));
+
+    u8 bytes[LINE_CAPACITY / 2];
+    usize count = 0;
+    const usize length = strlen(hex);
+    usize index = 0;
+    while (index < length) {
+        if (hex[index] == ' ') {
+            ++index;
+            continue;
+        }
+        const int high = hex_nibble(hex[index]);
+        const int low = index + 1 < length ? hex_nibble(hex[index + 1]) : -1;
+        if (high < 0 || low < 0) {
+            ctx_error(context, "invalid hex byte at offset %llu\n",
+                      static_cast<unsigned long long>(index));
+            return;
+        }
+        if (count >= sizeof(bytes)) {
+            ctx_error(context, "hex payload is too long\n");
+            return;
+        }
+        bytes[count++] = static_cast<u8>((high << 4) | low);
+        index += 2;
+    }
+
+    char path[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, path_argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry existing;
+    if (fat32::lookup(path, existing)) {
+        if (existing.directory) {
+            ctx_error(context, "%s is a directory\n", path);
+            return;
+        }
+    } else if (!fat32::create_file(path)) {
+        ctx_error(context, "cannot create %s\n", path);
+        return;
+    }
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        ctx_error(context, "cannot open %s for writing\n", path);
+        return;
+    }
+    if (!file.seek(file.size())) {
+        ctx_error(context, "cannot seek %s\n", path);
+        file.close();
+        return;
+    }
+    if (count != 0) {
+        const isize written = file.write(bytes, count);
+        if (written < 0 || static_cast<usize>(written) != count) {
+            ctx_error(context, "write failed: %s\n", path);
+            file.close();
+            return;
+        }
+    }
+    file.close();
+    ctx_print(context, "hex +%llu bytes -> %s\n",
+              static_cast<unsigned long long>(count), path);
+}
+
 void command_show_file(JobContext& context, const char* argument)
 {
     char requested[PATH_CAPACITY];
@@ -2569,6 +2661,35 @@ void command_run(JobContext& context, const char* argument)
     }
     (void)user::run(path);
     context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_run_image(JobContext& context, const char* argument)
+{
+    char address_text[64];
+    char size_text[64];
+    const char* cursor = argument;
+    if (!next_token(cursor, address_text, sizeof(address_text)) ||
+        !next_token(cursor, size_text, sizeof(size_text))) {
+        ctx_error(context, "usage: RunImage <physical-address> <size>\n");
+        return;
+    }
+    u32 address = 0;
+    u32 size = 0;
+    if (!parse_u32(address_text, address) || !parse_u32(size_text, size) ||
+        size == 0) {
+        ctx_error(context, "invalid address or size\n");
+        return;
+    }
+#if defined(__x86_64__)
+    (void)user::run_image(
+        reinterpret_cast<const u8*>(static_cast<uptr>(address)),
+        static_cast<usize>(size));
+    context.severity = severity_max(context.severity, Severity::Info);
+#else
+    (void)address;
+    (void)size;
+    ctx_error(context, "RunImage is only supported on AMD64\n");
+#endif
 }
 
 void command_load_file(JobContext& context, const char* argument)

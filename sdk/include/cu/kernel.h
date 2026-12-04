@@ -41,6 +41,10 @@ typedef struct CuKernelApi {
     CuI32 (*snapshot_register)(const struct CuSnapshotProvider* provider);
     CuI32 (*snapshot_unregister)(const char* name);
 
+    CuU64 (*alloc_frame)(void);
+    void (*free_frame)(CuU64 frame);
+    CuI32 (*map_page)(CuU64 virtual_address, CuU64 physical_address, CuU64 flags);
+
     void* reserved[12];
 } CuKernelApi;
 

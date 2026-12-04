@@ -14,6 +14,7 @@
 #include "cu/capability.h"
 #include "cu/kernel.h"
 #include "cu/module.h"
+#include "cu/memory.h"
 #include "cu/module_format.h"
 #include "cu/service.h"
 #include "cu/snapshot.h"
@@ -144,6 +145,23 @@ CuI32 api_snapshot_register(const CuSnapshotProvider*)
 CuI32 api_snapshot_unregister(const char*)
 {
     return CU_ERR_UNSUPPORTED;
+}
+
+CuU64 api_alloc_frame()
+{
+    return memory::allocate_frame();
+}
+
+void api_free_frame(CuU64 frame)
+{
+    memory::release_frame(frame);
+}
+
+CuI32 api_map_page(CuU64 virtual_address, CuU64 physical_address, CuU64 flags)
+{
+    return vmm::map_page(virtual_address, physical_address, flags)
+               ? CU_OK
+               : CU_ERR_FAULT;
 }
 
 void remove_services_for_module(u32 module_id)
@@ -337,6 +355,16 @@ bool load_one(const bundle::Entry& entry)
     info.capabilities = module.capability_mask;
     info.started = true;
     g_module_count++;
+
+    if (strcmp(module.name, "cu.memory") == 0) {
+        CuService service = {};
+        if (api_service_lookup("cu.memory", CU_ABI_MAJOR, CU_ABI_MINOR,
+                               &service) == CU_OK) {
+            heap::bind_service(service.vtable);
+        } else {
+            console::write("[warn] cu.memory published no service\n");
+        }
+    }
     return true;
 }
 
@@ -373,6 +401,9 @@ bool initialize()
     g_api.panic = api_panic;
     g_api.snapshot_register = api_snapshot_register;
     g_api.snapshot_unregister = api_snapshot_unregister;
+    g_api.alloc_frame = api_alloc_frame;
+    g_api.free_frame = api_free_frame;
+    g_api.map_page = api_map_page;
     for (usize index = 0; index < sizeof(g_api.reserved) / sizeof(g_api.reserved[0]);
          ++index) {
         g_api.reserved[index] = nullptr;

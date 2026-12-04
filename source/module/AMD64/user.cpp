@@ -458,11 +458,25 @@ bool load_and_run(const char* path)
         return false;
     }
 
+    const bool ok = run_image(blob, size);
+    heap::deallocate(blob);
+    return ok;
+}
+
+} // namespace
+
+bool run_image(const u8* blob, usize size)
+{
+    if (blob == nullptr || size == 0 || size > MAX_IMAGE_BYTES) {
+        console::printf("run: invalid image size %llu\n",
+                        static_cast<unsigned long long>(size));
+        return false;
+    }
+
     const bool is_poex = size >= 4 && memcmp(blob, "PoEx", 4) == 0;
     const bool is_podl = size >= 4 && memcmp(blob, "PoDL", 4) == 0;
     if (is_podl) {
         console::write("run: PoDL has no entry point\n");
-        heap::deallocate(blob);
         return false;
     }
 
@@ -470,7 +484,6 @@ bool load_and_run(const char* path)
     release_po_images();
     if (!g_space.create()) {
         console::write("run: cannot create the user address space\n");
-        heap::deallocate(blob);
         return false;
     }
     u64 entry = 0;
@@ -481,7 +494,6 @@ bool load_and_run(const char* path)
     } else {
         loaded = load_cuex_member(blob, size, g_space, entry);
     }
-    heap::deallocate(blob);
     if (!loaded) {
         g_space.release();
         release_po_images();
@@ -510,8 +522,6 @@ bool load_and_run(const char* path)
     release_po_images();
     return true;
 }
-
-} // namespace
 
 bool run(const char* path)
 {

@@ -17,10 +17,12 @@ struct Statistics {
     usize allocation_count;
 };
 
-// Reserves the heap's virtual region, maps the first growth chunk, and runs
-// an in-kernel self-test of allocation, growth, alignment, and coalescing.
-// Call after vmm::initialize. Fails if the self-test does not hold.
+// Initializes the core boot heap. The full kernel heap is owned by the
+// CuMemory module; bind_service switches allocation to its vtable.
 bool initialize();
+
+// Called by the module loader after CuMemory publishes cu.memory.
+void bind_service(const void* vtable);
 
 // Returns a 16-byte aligned block of at least `size` bytes, or nullptr.
 // Backing frames are allocated lazily; allocation is first-fit over the free

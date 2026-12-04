@@ -63,7 +63,6 @@ AARCH64_TEXT_OFFSET = 0x80000
 COMMON_SOURCES = (
     "lib.cpp",
     "memory.cpp",
-    "heap.cpp",
     "fat32.cpp",
     "file.cpp",
     "cuformat.cpp",
@@ -76,6 +75,7 @@ COMMON_SOURCES = (
     "common/poformat.cpp",
 )
 AMD64_SOURCES = (
+    "heap_shim.cpp",
     "module_loader.cpp",
     "block.cpp",
     "console.cpp",
@@ -117,6 +117,7 @@ AARCH64_SOURCES = (
     "dtb.cpp",
     "gic.cpp",
     "gui.cpp",
+    "heap.cpp",
     "kernel.cpp",
     "keyboard.cpp",
     "module_loader.cpp",
@@ -1290,6 +1291,7 @@ BIOS_REQUIREMENTS = [
     "table frames :",
     "kernel virtual: 0xffffffff80100000 -> 0x100000",
     "cu.hello 0.1.0 slot=0",
+    "cu.memory 0.1.0 slot=1",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1327,6 +1329,7 @@ UEFI_REQUIREMENTS = [
     "higher half",
     "firmware map",
     "cu.hello 0.1.0 slot=0",
+    "cu.memory 0.1.0 slot=1",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
