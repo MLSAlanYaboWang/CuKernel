@@ -1,0 +1,52 @@
+{
+	"configurations": [
+		{
+			"name": "CuKernel AMD64",
+			"includePath": [
+				"${workspaceFolder}/head/AMD64",
+				"${workspaceFolder}/head",
+				"${workspaceFolder}/source"
+			],
+			"defines": [
+				"__CUKERNEL__"
+			],
+			"compilerPath": "F:/LLVM/bin/clang++.exe",
+			"compilerArgs": [
+				"--target=x86_64-unknown-none-elf",
+				"-ffreestanding",
+				"-fno-exceptions",
+				"-fno-rtti",
+				"-mno-red-zone",
+				"-mcmodel=kernel"
+			],
+			"cStandard": "c17",
+			"cppStandard": "c++20",
+			"intelliSenseMode": "windows-clang-x64"
+		},
+		{
+			"name": "CuKernel AArch64",
+			"includePath": [
+				"${workspaceFolder}/head/AArch64",
+				"${workspaceFolder}/head",
+				"${workspaceFolder}/source"
+			],
+			"defines": [
+				"__CUKERNEL__",
+				"__CUKERNEL_AARCH64__"
+			],
+			"compilerPath": "F:/LLVM/bin/clang++.exe",
+			"compilerArgs": [
+				"--target=aarch64-unknown-none-elf",
+				"-ffreestanding",
+				"-fno-exceptions",
+				"-fno-rtti",
+				"-mgeneral-regs-only",
+				"-mno-outline-atomics"
+			],
+			"cStandard": "c17",
+			"cppStandard": "c++20",
+			"intelliSenseMode": "windows-clang-arm64"
+		}
+	],
+	"version": 4
+}

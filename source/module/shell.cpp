@@ -1,0 +1,4067 @@
+#include "block.hpp"
+#include "console.hpp"
+#include "cpu.hpp"
+#include "fat32.hpp"
+#include "file.hpp"
+#include "gui.hpp"
+#include "heap.hpp"
+#include "keyboard.hpp"
+#include "lib.hpp"
+#include "memory.hpp"
+#include "net.hpp"
+#include "reload.hpp"
+#include "serial.hpp"
+#include "shell.hpp"
+#include "thread.hpp"
+#include "timer.hpp"
+#include "types.hpp"
+#include "user.hpp"
+#include "version.hpp"
+#include "vmm.hpp"
+
+namespace cu {
+namespace shell {
+
+namespace {
+
+constexpr usize LINE_CAPACITY = 200;
+constexpr usize PATH_CAPACITY = 280;
+constexpr usize COMPONENT_CAPACITY = 64;
+constexpr usize MAX_COMPONENTS = 16;
+constexpr u32 TERMINAL_COUNT = 10;
+constexpr u32 JOB_CAPACITY = 8;
+constexpr u32 CAPTURE_CAPACITY = 2048;
+constexpr u32 CACHE_CAPACITY = 2048;
+constexpr u32 LOG_LINES = 256;
+// Storage bounds for the shell layout. The live grid is derived from the
+// console backend in update_geometry(); these only size the static buffers.
+constexpr u32 MAX_LOG_WIDTH = 256;
+constexpr u32 MAX_LOG_ROWS = 140;
+constexpr u32 MIN_COLUMNS = 20;
+constexpr u32 MIN_ROWS = 8;
+// Rows reserved outside the scrolling log area: work directory, two
+// separators, the input line, and the status line.
+constexpr u32 FIXED_ROWS = 5;
+constexpr u32 MAX_MEMORY_HANDLES = 8;
+constexpr u32 MAX_TASKS = 6;
+constexpr u32 HISTORY_LINES = 16;
+constexpr u32 MAX_TREE_ENTRIES = 24;
+constexpr u32 MAX_TREE_DEPTH = 8;
+constexpr usize WORKER_STACK = 24576;
+
+constexpr u32 ROW_WORKDIR = 0;
+constexpr u32 ROW_LOG_TOP = 1;
+
+// Live layout, recomputed from console::columns()/rows() at shell start.
+u32 g_log_width = 80;
+u32 g_log_rows = 20;
+u32 g_row_separator_top = 21;
+u32 g_row_input = 22;
+u32 g_row_separator_bottom = 23;
+u32 g_row_status = 24;
+
+enum class Severity : u32 {
+    None = 0,
+    Info,
+    Warning,
+    Error,
+    Crash,
+};
+
+enum class ReloadState : u32 {
+    None = 0,
+    Pending,
+    Refreshing,
+};
+
+struct LogLine {
+    char text[MAX_LOG_WIDTH + 1];
+    u16 length;
+    u8 attribute;
+};
+
+struct CaptureCell {
+    char value;
+    u8 attribute;
+};
+
+struct Capture {
+    CaptureCell cells[CAPTURE_CAPACITY];
+    u32 length;
+};
+
+struct Job {
+    char line[LINE_CAPACITY];
+    u32 sequence;
+};
+
+struct Terminal {
+    char cwd[PATH_CAPACITY];
+    bool locked_cwd;
+    Job jobs[JOB_CAPACITY];
+    u32 head;
+    u32 tail;
+    bool running;
+    u32 completed;
+    u32 failed;
+    int thread_id;
+    char clip_path[PATH_CAPACITY];
+    u8 clip_type;
+};
+
+// The "..." virtual file belongs to a directory, not to a terminal: two
+// terminals working in the same directory share one cache.
+constexpr u32 CACHE_SLOTS = 8;
+
+struct DirectoryCache {
+    bool used;
+    u32 stamp;
+    char directory[PATH_CAPACITY];
+    char data[CACHE_CAPACITY];
+    u32 length;
+};
+
+struct PathParts {
+    u32 volume;
+    char components[MAX_COMPONENTS][COMPONENT_CAPACITY];
+    u32 count;
+};
+
+struct MemoryHandle {
+    bool used;
+    u8* data;
+    usize size;
+};
+
+struct TaskRecord {
+    bool used;
+    int id;
+    int thread_id;
+    u8 state; // 1 running, 2 stopped, 3 done
+    char name[24];
+    char command[LINE_CAPACITY];
+    char cwd[PATH_CAPACITY];
+    bool locked_cwd;
+};
+
+struct JobContext {
+    int terminal;
+    int capture_index;
+    Terminal* term;
+    char* cwd;
+    bool* locked_cwd;
+    Severity severity;
+    bool fs_locked;
+};
+
+struct DirectoryListContext {
+    JobContext* context;
+    const char* parent;
+    u32 count;
+};
+
+struct EntryBuffer {
+    fat32::Entry entries[MAX_TREE_ENTRIES];
+    u32 count;
+    bool overflow;
+};
+
+using Handler = void (*)(JobContext&, const char*);
+
+struct CommandEntry {
+    const char* name;
+    const char* alias;
+    bool filesystem;
+    Handler handler;
+};
+
+const BootInfo* g_boot_info = nullptr;
+Terminal g_terminals[TERMINAL_COUNT];
+DirectoryCache g_caches[CACHE_SLOTS];
+u32 g_cache_clock = 0;
+Capture g_captures[TERMINAL_COUNT + MAX_TASKS];
+TaskRecord g_tasks[MAX_TASKS];
+MemoryHandle g_memory[MAX_MEMORY_HANDLES];
+LogLine g_log[LOG_LINES];
+u32 g_log_head = 0;
+u32 g_log_count = 0;
+u64 g_info_count = 0;
+Severity g_info_severity = Severity::None;
+ReloadState g_reload_state = ReloadState::None;
+bool g_dirty = true;
+u32 g_focus = 0;
+u32 g_round_robin = 0;
+u32 g_next_sequence = 1;
+int g_next_task_id = 1;
+int g_fs_owner = -1;
+
+char g_input[LINE_CAPACITY];
+u32 g_input_length = 0;
+char g_history[HISTORY_LINES][LINE_CAPACITY];
+u32 g_history_count = 0;
+u32 g_history_next = 0;
+
+char g_displayed[MAX_LOG_ROWS][MAX_LOG_WIDTH];
+u8 g_displayed_attribute[MAX_LOG_ROWS];
+bool g_displayed_valid[MAX_LOG_ROWS];
+
+// Forward declarations for helpers used across the command table.
+void command_help(JobContext&, const char*);
+void command_info(JobContext&, const char*);
+void command_memory(JobContext&, const char*);
+void command_virtual_memory(JobContext&, const char*);
+void command_heap(JobContext&, const char*);
+void command_uptime(JobContext&, const char*);
+void command_disks(JobContext&, const char*);
+void command_sector(JobContext&, const char*);
+void command_disk_test(JobContext&, const char*);
+void command_format(JobContext&, const char*);
+void command_list_directories(JobContext&, const char*);
+void command_list_files(JobContext&, const char*);
+void command_filesystem_tree(JobContext&, const char*);
+void command_create_directory(JobContext&, const char*);
+void command_destroy_directory(JobContext&, const char*);
+void command_change_directory(JobContext&, const char*);
+void command_lock_directory(JobContext&, const char*);
+void command_unlock_directory(JobContext&, const char*);
+void command_create_file(JobContext&, const char*);
+void command_destroy_file(JobContext&, const char*);
+void command_copy_file(JobContext&, const char*);
+void command_cut_file(JobContext&, const char*);
+void command_paste_file(JobContext&, const char*);
+void command_rename_file(JobContext&, const char*);
+void command_copy_directory(JobContext&, const char*);
+void command_cut_directory(JobContext&, const char*);
+void command_paste_directory(JobContext&, const char*);
+void command_rename_directory(JobContext&, const char*);
+void command_load_file(JobContext&, const char*);
+void command_store_file(JobContext&, const char*);
+void command_append_file(JobContext&, const char*);
+void command_show_file(JobContext&, const char*);
+void command_run(JobContext&, const char*);
+void command_allocate_memory(JobContext&, const char*);
+void command_free_memory(JobContext&, const char*);
+void command_write_memory(JobContext&, const char*);
+void command_read_memory(JobContext&, const char*);
+void command_dump_memory(JobContext&, const char*);
+void command_create_task(JobContext&, const char*);
+void command_destroy_task(JobContext&, const char*);
+void command_stop_task(JobContext&, const char*);
+void command_continue_task(JobContext&, const char*);
+void command_list_tasks(JobContext&, const char*);
+void command_create_connect(JobContext&, const char*);
+void command_destroy_connect(JobContext&, const char*);
+void command_list_connects(JobContext&, const char*);
+void command_send_connect(JobContext&, const char*);
+void command_recv_connect(JobContext&, const char*);
+void command_ping(JobContext&, const char*);
+void command_ping_ipv6(JobContext&, const char*);
+void command_ip(JobContext&, const char*);
+void command_shutdown(JobContext&, const char*);
+void command_reboot(JobContext&, const char*);
+void command_halt(JobContext&, const char*);
+void command_reload_kernel(JobContext&, const char*);
+void command_echo(JobContext&, const char*);
+void execute_line(JobContext&, char*);
+
+const CommandEntry COMMANDS[] = {
+    {"Help", "help", false, command_help},
+    {"SystemInfo", "info", false, command_info},
+    {"MemoryInfo", "mem", false, command_memory},
+    {"VirtualMemory", "vm", false, command_virtual_memory},
+    {"HeapInfo", "heap", false, command_heap},
+    {"Uptime", "ticks", false, command_uptime},
+    {"DiskInfo", "disks", false, command_disks},
+    {"Sector", "sector", false, command_sector},
+    {"DiskTest", "disktest", true, command_disk_test},
+    {"FormatDisk", "format", true, command_format},
+    {"ListDirectories", nullptr, true, command_list_directories},
+    {"ListFiles", nullptr, true, command_list_files},
+    {"FileSystemTree", nullptr, true, command_filesystem_tree},
+    {"CreateDirectory", "mkdir", true, command_create_directory},
+    {"DestroyDirectory", "rmdir", true, command_destroy_directory},
+    {"ChangeWorkDirectory", "cd", true, command_change_directory},
+    {"LockWorkDirectory", "lockdir", false, command_lock_directory},
+    {"UnlockWorkDirectory", "unlockdir", false, command_unlock_directory},
+    {"CreateFile", "mkfile", true, command_create_file},
+    {"DestroyFile", "rmfile", true, command_destroy_file},
+    {"CopyFile", "cp", true, command_copy_file},
+    {"CutFile", nullptr, true, command_cut_file},
+    {"PasteFile", nullptr, true, command_paste_file},
+    {"RenameFile", "mv", true, command_rename_file},
+    {"CopyDirectory", "cpdir", true, command_copy_directory},
+    {"CutDirectory", nullptr, true, command_cut_directory},
+    {"PasteDirectory", nullptr, true, command_paste_directory},
+    {"RenameDirectory", "mvdir", true, command_rename_directory},
+    {"LoadFile", nullptr, true, command_load_file},
+    {"StoreFile", "write", true, command_store_file},
+    {"AppendFile", "append", true, command_append_file},
+    {"ShowFile", "cat", true, command_show_file},
+    {"Run", "run", true, command_run},
+    {"AllocateMemory", "malloc", false, command_allocate_memory},
+    {"FreeMemory", "free", false, command_free_memory},
+    {"WriteMemory", nullptr, false, command_write_memory},
+    {"ReadMemory", nullptr, false, command_read_memory},
+    {"DumpMemory", nullptr, false, command_dump_memory},
+    {"CreateTask", nullptr, false, command_create_task},
+    {"DestroyTask", nullptr, false, command_destroy_task},
+    {"StopTask", nullptr, false, command_stop_task},
+    {"ContinueTask", nullptr, false, command_continue_task},
+    {"ListTasks", nullptr, false, command_list_tasks},
+    {"CreateConnect", nullptr, false, command_create_connect},
+    {"DestroyConnect", nullptr, false, command_destroy_connect},
+    {"ListConnects", nullptr, false, command_list_connects},
+    {"SendConnect", nullptr, false, command_send_connect},
+    {"RecvConnect", nullptr, false, command_recv_connect},
+    {"Ping", nullptr, false, command_ping},
+    {"PingIPv6", nullptr, false, command_ping_ipv6},
+    {"IP", "ip", false, command_ip},
+    {"Shutdown", nullptr, false, command_shutdown},
+    {"Reboot", "reboot", false, command_reboot},
+    {"Halt", "halt", false, command_halt},
+    {"ReloadKernel", nullptr, true, command_reload_kernel},
+    {"Echo", nullptr, false, command_echo},
+};
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+char lower_ascii(char value)
+{
+    return (value >= 'A' && value <= 'Z')
+               ? static_cast<char>(value + ('a' - 'A'))
+               : value;
+}
+
+bool equals_ci(const char* left, const char* right)
+{
+    if (left == nullptr || right == nullptr) {
+        return false;
+    }
+    while (*left != '\0' && *right != '\0') {
+        if (lower_ascii(*left) != lower_ascii(*right)) {
+            return false;
+        }
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+bool starts_ci(const char* text, const char* prefix)
+{
+    while (*prefix != '\0') {
+        if (lower_ascii(*text) != lower_ascii(*prefix)) {
+            return false;
+        }
+        ++text;
+        ++prefix;
+    }
+    return true;
+}
+
+void copy_text(char* output, usize capacity, const char* input)
+{
+    if (output == nullptr || capacity == 0) {
+        return;
+    }
+    usize index = 0;
+    if (input != nullptr) {
+        while (input[index] != '\0' && index + 1 < capacity) {
+            output[index] = input[index];
+            ++index;
+        }
+    }
+    output[index] = '\0';
+}
+
+void append_text(char* output, usize capacity, usize& position,
+                 const char* input)
+{
+    if (input == nullptr) {
+        return;
+    }
+    while (*input != '\0' && position + 1 < capacity) {
+        output[position++] = *input++;
+    }
+    output[position < capacity ? position : capacity - 1] = '\0';
+}
+
+void append_char(char* output, usize capacity, usize& position, char value)
+{
+    if (position + 1 < capacity) {
+        output[position++] = value;
+        output[position] = '\0';
+    }
+}
+
+void append_number(char* output, usize capacity, usize& position, u64 value,
+                   u32 base)
+{
+    char digits[24];
+    u32 count = 0;
+    do {
+        const u32 digit = static_cast<u32>(value % base);
+        digits[count++] =
+            static_cast<char>(digit < 10 ? '0' + digit : 'a' + digit - 10);
+        value /= base;
+    } while (value != 0);
+    while (count != 0) {
+        append_char(output, capacity, position, digits[--count]);
+    }
+}
+
+void skip_spaces(const char*& cursor)
+{
+    while (*cursor == ' ' || *cursor == '\t') {
+        ++cursor;
+    }
+}
+
+void trim_argument(const char* argument, char* output, usize capacity)
+{
+    if (argument == nullptr) {
+        output[0] = '\0';
+        return;
+    }
+    const char* begin = argument;
+    while (*begin == ' ' || *begin == '\t') {
+        ++begin;
+    }
+    const char* end = begin + strlen(begin);
+    while (end != begin && (end[-1] == ' ' || end[-1] == '\t')) {
+        --end;
+    }
+    usize length = static_cast<usize>(end - begin);
+    if (length >= 2 && begin[0] == '"' && begin[length - 1] == '"') {
+        ++begin;
+        length -= 2;
+    }
+    if (length + 1 > capacity) {
+        length = capacity - 1;
+    }
+    memcpy(output, begin, length);
+    output[length] = '\0';
+}
+
+bool next_token(const char*& cursor, char* output, usize capacity)
+{
+    skip_spaces(cursor);
+    if (*cursor == '\0') {
+        output[0] = '\0';
+        return false;
+    }
+    usize length = 0;
+    if (*cursor == '"') {
+        ++cursor;
+        while (*cursor != '\0' && *cursor != '"') {
+            if (length + 1 < capacity) {
+                output[length++] = *cursor;
+            }
+            ++cursor;
+        }
+        if (*cursor == '"') {
+            ++cursor;
+        }
+    } else {
+        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+            if (length + 1 < capacity) {
+                output[length++] = *cursor;
+            }
+            ++cursor;
+        }
+    }
+    output[length] = '\0';
+    return true;
+}
+
+bool parse_u32(const char* text, u32& value)
+{
+    if (text == nullptr || *text == '\0') {
+        return false;
+    }
+    u32 base = 10;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16;
+        text += 2;
+    }
+    u64 result = 0;
+    while (*text != '\0') {
+        u32 digit = 0;
+        if (*text >= '0' && *text <= '9') {
+            digit = static_cast<u32>(*text - '0');
+        } else if (base == 16 && *text >= 'a' && *text <= 'f') {
+            digit = static_cast<u32>(*text - 'a' + 10);
+        } else if (base == 16 && *text >= 'A' && *text <= 'F') {
+            digit = static_cast<u32>(*text - 'A' + 10);
+        } else {
+            return false;
+        }
+        if (digit >= base) {
+            return false;
+        }
+        result = result * base + digit;
+        if (result > 0xFFFFFFFFULL) {
+            return false;
+        }
+        ++text;
+    }
+    value = static_cast<u32>(result);
+    return true;
+}
+
+u16 hex_digit(char value)
+{
+    if (value >= '0' && value <= '9') {
+        return static_cast<u16>(value - '0');
+    }
+    if (value >= 'a' && value <= 'f') {
+        return static_cast<u16>(value - 'a' + 10);
+    }
+    if (value >= 'A' && value <= 'F') {
+        return static_cast<u16>(value - 'A' + 10);
+    }
+    return 0xFFFF;
+}
+
+u32 parse_hex_bytes(const char* text, u8* output, u32 capacity)
+{
+    u32 count = 0;
+    u16 high = 0xFFFF;
+    while (*text != '\0' && count < capacity) {
+        if (*text == ' ' || *text == '\t' || *text == ',') {
+            ++text;
+            continue;
+        }
+        const u16 digit = hex_digit(*text);
+        if (digit == 0xFFFF) {
+            break;
+        }
+        if (high == 0xFFFF) {
+            high = digit;
+        } else {
+            output[count++] = static_cast<u8>((high << 4) | digit);
+            high = 0xFFFF;
+        }
+        ++text;
+    }
+    return count;
+}
+
+Severity severity_max(Severity left, Severity right)
+{
+    return static_cast<u32>(left) >= static_cast<u32>(right) ? left : right;
+}
+
+void ctx_print(JobContext& context, const char* format, ...)
+{
+    (void)context;
+    va_list arguments;
+    __builtin_va_start(arguments, format);
+    console::vprintf(format, arguments);
+    __builtin_va_end(arguments);
+}
+
+void ctx_error(JobContext& context, const char* format, ...)
+{
+    console::set_color(console::Color::LightRed, console::Color::Black);
+    va_list arguments;
+    __builtin_va_start(arguments, format);
+    console::vprintf(format, arguments);
+    __builtin_va_end(arguments);
+    console::reset_color();
+    context.severity = severity_max(context.severity, Severity::Error);
+}
+
+void ctx_warn(JobContext& context, const char* format, ...)
+{
+    console::set_color(console::Color::Yellow, console::Color::Black);
+    va_list arguments;
+    __builtin_va_start(arguments, format);
+    console::vprintf(format, arguments);
+    __builtin_va_end(arguments);
+    console::reset_color();
+    context.severity = severity_max(context.severity, Severity::Warning);
+}
+
+void ctx_note(JobContext& context, const char* format, ...)
+{
+    console::set_color(console::Color::LightCyan, console::Color::Black);
+    va_list arguments;
+    __builtin_va_start(arguments, format);
+    console::vprintf(format, arguments);
+    __builtin_va_end(arguments);
+    console::reset_color();
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// ---------------------------------------------------------------------------
+// Log ring and output capture
+// ---------------------------------------------------------------------------
+
+bool is_blank_message(const CaptureCell* cells, u32 length)
+{
+    for (u32 index = 0; index < length; ++index) {
+        if (cells[index].value != ' ') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Counts one logical message, regardless of how many 80-column rows it
+// occupies in the ring.
+void count_message(const CaptureCell* cells, u32 length)
+{
+    if (length != 0 && !is_blank_message(cells, length)) {
+        ++g_info_count;
+    }
+}
+
+void push_log_cells(const CaptureCell* cells, u32 length)
+{
+    u8 attribute = cells != nullptr && length != 0 ? cells[0].attribute : 0x07;
+    if (attribute == 0) {
+        attribute = 0x07;
+    }
+
+    u32 offset = 0;
+    do {
+        u32 take = length - offset;
+        if (take > g_log_width) {
+            take = g_log_width;
+        }
+        u32 index = 0;
+        if (g_log_count < LOG_LINES) {
+            index = (g_log_head + g_log_count) % LOG_LINES;
+            ++g_log_count;
+        } else {
+            index = g_log_head;
+            g_log_head = (g_log_head + 1) % LOG_LINES;
+        }
+        LogLine& line = g_log[index];
+        for (u32 position = 0; position < take; ++position) {
+            line.text[position] = cells[offset + position].value;
+        }
+        line.text[take] = '\0';
+        line.length = static_cast<u16>(take);
+        line.attribute = attribute;
+        offset += take;
+    } while (offset < length);
+}
+
+void push_log_line(const char* text, u8 attribute)
+{
+    CaptureCell cells[MAX_LOG_WIDTH];
+    const usize length = strlen(text);
+    bool blank = true;
+    for (usize index = 0; index < length; ++index) {
+        if (text[index] != ' ') {
+            blank = false;
+            break;
+        }
+    }
+    if (!blank) {
+        ++g_info_count;
+    }
+    u32 offset = 0;
+    do {
+        u32 take = static_cast<u32>(length - offset);
+        if (take > g_log_width) {
+            take = g_log_width;
+        }
+        for (u32 index = 0; index < take; ++index) {
+            cells[index].value = text[offset + index];
+            cells[index].attribute = attribute;
+        }
+        push_log_cells(cells, take);
+        offset += take;
+    } while (offset < length);
+}
+
+void capture_reset(Capture& capture)
+{
+    capture.length = 0;
+}
+
+void capture_flush_lines(Capture& capture)
+{
+    u32 start = 0;
+    u32 index = 0;
+    while (index < capture.length) {
+        const char value = capture.cells[index].value;
+        if (value == '\n' || value == '\r') {
+            count_message(capture.cells + start, index - start);
+            push_log_cells(capture.cells + start, index - start);
+            if (value == '\r' && index + 1 < capture.length &&
+                capture.cells[index + 1].value == '\n') {
+                ++index;
+            }
+            start = index + 1;
+        }
+        ++index;
+    }
+    if (start != 0) {
+        const u32 remaining = capture.length - start;
+        for (u32 position = 0; position < remaining; ++position) {
+            capture.cells[position] = capture.cells[start + position];
+        }
+        capture.length = remaining;
+    }
+}
+
+void capture_flush(Capture& capture)
+{
+    capture_flush_lines(capture);
+    if (capture.length != 0) {
+        count_message(capture.cells, capture.length);
+        push_log_cells(capture.cells, capture.length);
+        capture.length = 0;
+    }
+}
+
+void capture_sink(void* raw, char value, u8 attribute)
+{
+    auto* capture = static_cast<Capture*>(raw);
+    if (capture == nullptr) {
+        return;
+    }
+    if (value == '\b') {
+        return;
+    }
+    if (value == '\t') {
+        for (u32 index = 0; index < 4; ++index) {
+            capture_sink(raw, ' ', attribute);
+        }
+        return;
+    }
+    if (value != '\n' && value != '\r' &&
+        (value < 0x20 || static_cast<u8>(value) >= 0x7F)) {
+        return;
+    }
+    if (capture->length >= CAPTURE_CAPACITY) {
+        capture_flush_lines(*capture);
+        if (capture->length >= CAPTURE_CAPACITY) {
+            capture_flush(*capture);
+        }
+    }
+    capture->cells[capture->length].value = value;
+    capture->cells[capture->length].attribute = attribute;
+    ++capture->length;
+    if (value == '\n' || value == '\r') {
+        capture_flush_lines(*capture);
+    }
+}
+
+// Main-thread formatted log output (used by meta commands).
+void main_log(const char* format, ...)
+{
+    Capture capture;
+    capture_reset(capture);
+    console::set_sink(capture_sink, &capture);
+    console::reset_color();
+    va_list arguments;
+    __builtin_va_start(arguments, format);
+    console::vprintf(format, arguments);
+    __builtin_va_end(arguments);
+    console::set_sink(nullptr, nullptr);
+    capture_flush(capture);
+    g_dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// Path handling
+// ---------------------------------------------------------------------------
+
+bool parse_components(const char* cursor, PathParts& parts)
+{
+    while (*cursor == '/') {
+        ++cursor;
+    }
+    while (*cursor != '\0') {
+        const char* begin = cursor;
+        while (*cursor != '\0' && *cursor != '/') {
+            ++cursor;
+        }
+        const usize length = static_cast<usize>(cursor - begin);
+        if (length != 0) {
+            if (length == 1 && begin[0] == '.') {
+                // current directory
+            } else if (length == 2 && begin[0] == '.' && begin[1] == '.') {
+                if (parts.count != 0) {
+                    --parts.count;
+                }
+            } else {
+                if (parts.count >= MAX_COMPONENTS ||
+                    length + 1 > COMPONENT_CAPACITY) {
+                    return false;
+                }
+                memcpy(parts.components[parts.count], begin, length);
+                parts.components[parts.count][length] = '\0';
+                ++parts.count;
+            }
+        }
+        while (*cursor == '/') {
+            ++cursor;
+        }
+    }
+    return true;
+}
+
+bool parse_absolute_parts(const char* path, PathParts& parts)
+{
+    parts.volume = 0;
+    parts.count = 0;
+    if (path == nullptr) {
+        return false;
+    }
+    const char* cursor = path;
+    while (*cursor == '/') {
+        ++cursor;
+    }
+    if (starts_ci(cursor, "disks/")) {
+        cursor += 6;
+    }
+    if (!starts_ci(cursor, "disk")) {
+        return false;
+    }
+    cursor += 4;
+    if (*cursor < '0' || *cursor > '9') {
+        return false;
+    }
+    u32 volume = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        volume = volume * 10 + static_cast<u32>(*cursor - '0');
+        if (volume > 4) {
+            return false;
+        }
+        ++cursor;
+    }
+    if (volume == 0 || (*cursor != '\0' && *cursor != '/')) {
+        return false;
+    }
+    parts.volume = volume;
+    return parse_components(cursor, parts);
+}
+
+bool resolve_path(const char* cwd, const char* input, char* output,
+                  usize capacity)
+{
+    PathParts parts;
+    if (input == nullptr || input[0] == '\0') {
+        copy_text(output, capacity, cwd);
+        return output[0] != '\0';
+    }
+    if (input[0] == '/') {
+        if (input[1] == '\0') {
+            if (!parse_absolute_parts(cwd, parts)) {
+                return false;
+            }
+        } else if (!parse_absolute_parts(input, parts)) {
+            return false;
+        }
+    } else {
+        if (!parse_absolute_parts(cwd, parts)) {
+            return false;
+        }
+        if (!parse_components(input, parts)) {
+            return false;
+        }
+    }
+
+    usize position = 0;
+    output[0] = '\0';
+    append_text(output, capacity, position, "/disk");
+    append_number(output, capacity, position, parts.volume, 10);
+    for (u32 index = 0; index < parts.count; ++index) {
+        append_char(output, capacity, position, '/');
+        append_text(output, capacity, position, parts.components[index]);
+    }
+    return true;
+}
+
+// Single-path commands accept a whitespace-separated component list:
+// "mkdir . a" is "./a" and "mkdir .. a" is "../a". A quoted token keeps
+// its spaces, so mkdir "/disk1/Hello Directory" names one entry.
+bool build_path_expression(const char* argument, char* output, usize capacity)
+{
+    const char* cursor = argument;
+    char token[PATH_CAPACITY];
+    usize position = 0;
+    bool first = true;
+    output[0] = '\0';
+    while (next_token(cursor, token, sizeof(token))) {
+        const usize length = strlen(token);
+        if (length == 0) {
+            continue;
+        }
+        if (!first) {
+            if (position + 1 >= capacity) {
+                return false;
+            }
+            output[position++] = '/';
+        }
+        if (position + length + 1 > capacity) {
+            return false;
+        }
+        memcpy(output + position, token, length);
+        position += length;
+        first = false;
+    }
+    output[position] = '\0';
+    return true;
+}
+
+bool resolve_argument_path(const char* cwd, const char* argument, char* output,
+                           usize capacity)
+{
+    char expression[PATH_CAPACITY];
+    if (!build_path_expression(argument, expression, sizeof(expression))) {
+        return false;
+    }
+    return resolve_path(cwd, expression, output, capacity);
+}
+
+// "..." names the in-memory cache file of the directory before it. It is
+// never a FAT32 entry, so any real directory operation on it is rejected.
+bool is_cache_path(const char* canonical, char* directory, usize capacity)
+{
+    const usize length = strlen(canonical);
+    if (length < 4 || canonical[length - 4] != '/' ||
+        canonical[length - 3] != '.' || canonical[length - 2] != '.' ||
+        canonical[length - 1] != '.') {
+        return false;
+    }
+    for (usize index = 0; index + 4 < length; ++index) {
+        if (canonical[index] == '/' && canonical[index + 1] == '.' &&
+            canonical[index + 2] == '.' && canonical[index + 3] == '.') {
+            return false;
+        }
+    }
+    if (directory != nullptr && capacity != 0) {
+        const usize source = length - 4;
+        const usize count = source + 1 < capacity ? source : capacity - 1;
+        memcpy(directory, canonical, count);
+        directory[count] = '\0';
+    }
+    return true;
+}
+
+DirectoryCache* cache_lookup(const char* directory)
+{
+    for (u32 index = 0; index < CACHE_SLOTS; ++index) {
+        DirectoryCache& cache = g_caches[index];
+        if (cache.used && strcmp(cache.directory, directory) == 0) {
+            cache.stamp = ++g_cache_clock;
+            return &cache;
+        }
+    }
+    return nullptr;
+}
+
+DirectoryCache* cache_acquire(const char* directory)
+{
+    DirectoryCache* existing = cache_lookup(directory);
+    if (existing != nullptr) {
+        return existing;
+    }
+    DirectoryCache* slot = nullptr;
+    for (u32 index = 0; index < CACHE_SLOTS; ++index) {
+        if (!g_caches[index].used) {
+            slot = &g_caches[index];
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        slot = &g_caches[0];
+        for (u32 index = 1; index < CACHE_SLOTS; ++index) {
+            if (g_caches[index].stamp < slot->stamp) {
+                slot = &g_caches[index];
+            }
+        }
+    }
+    slot->used = true;
+    slot->stamp = ++g_cache_clock;
+    slot->length = 0;
+    copy_text(slot->directory, PATH_CAPACITY, directory);
+    return slot;
+}
+
+void cache_drop(const char* directory, bool tree)
+{
+    const usize length = strlen(directory);
+    for (u32 index = 0; index < CACHE_SLOTS; ++index) {
+        DirectoryCache& cache = g_caches[index];
+        if (!cache.used) {
+            continue;
+        }
+        if (strcmp(cache.directory, directory) == 0) {
+            cache.used = false;
+            continue;
+        }
+        if (tree && strncmp(cache.directory, directory, length) == 0 &&
+            cache.directory[length] == '/') {
+            cache.used = false;
+        }
+    }
+}
+
+u32 volume_of(const char* canonical)
+{
+    if (canonical == nullptr || !starts_ci(canonical, "/disk")) {
+        return 0;
+    }
+    const char* cursor = canonical + 5;
+    u32 volume = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        volume = volume * 10 + static_cast<u32>(*cursor - '0');
+        ++cursor;
+    }
+    return volume;
+}
+
+void display_path(const char* canonical, char* output, usize capacity)
+{
+    PathParts parts;
+    if (!parse_absolute_parts(canonical, parts)) {
+        copy_text(output, capacity, canonical);
+        return;
+    }
+    usize position = 0;
+    output[0] = '\0';
+    append_text(output, capacity, position, "/disks/disk");
+    append_number(output, capacity, position, parts.volume, 10);
+    append_char(output, capacity, position, '/');
+    for (u32 index = 0; index < parts.count; ++index) {
+        append_text(output, capacity, position, parts.components[index]);
+        append_char(output, capacity, position, '/');
+    }
+}
+
+const char* base_name(const char* canonical)
+{
+    const char* last = canonical;
+    for (const char* cursor = canonical; *cursor != '\0'; ++cursor) {
+        if (*cursor == '/') {
+            last = cursor + 1;
+        }
+    }
+    return last;
+}
+
+void parent_path(const char* canonical, char* output, usize capacity)
+{
+    copy_text(output, capacity, canonical);
+    char* last = nullptr;
+    for (char* cursor = output; *cursor != '\0'; ++cursor) {
+        if (*cursor == '/') {
+            last = cursor;
+        }
+    }
+    if (last != nullptr && last != output) {
+        *last = '\0';
+    }
+}
+
+void join_path(const char* parent, const char* name, char* output,
+               usize capacity)
+{
+    usize position = 0;
+    output[0] = '\0';
+    append_text(output, capacity, position, parent);
+    if (position == 0 || output[position - 1] != '/') {
+        append_char(output, capacity, position, '/');
+    }
+    append_text(output, capacity, position, name);
+}
+
+bool volume_ready(JobContext& context, const char* canonical)
+{
+    if (is_cache_path(canonical, nullptr, 0)) {
+        ctx_error(context, "... is a virtual cache file\n");
+        return false;
+    }
+    const u32 volume = volume_of(canonical);
+    if (volume == 0) {
+        ctx_error(context, "invalid path volume\n");
+        return false;
+    }
+    if (!fat32::mounted(volume - 1)) {
+        ctx_error(context, "/disk%u is not mounted (use FormatDisk %u)\n",
+                  volume, volume);
+        return false;
+    }
+    return true;
+}
+
+void fs_acquire()
+{
+    const int current = thread::current_id();
+    while (g_fs_owner != -1 && g_fs_owner != current) {
+        thread::yield();
+    }
+    g_fs_owner = current;
+}
+
+void fs_release()
+{
+    g_fs_owner = -1;
+}
+
+struct FsGuard {
+    JobContext& context;
+    explicit FsGuard(JobContext& value) : context(value)
+    {
+        fs_acquire();
+        context.fs_locked = true;
+    }
+    ~FsGuard()
+    {
+        if (context.fs_locked) {
+            fs_release();
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Info and diagnostics
+// ---------------------------------------------------------------------------
+
+void command_help(JobContext& context, const char*)
+{
+    ctx_print(context,
+              "Help    show this command list\n"
+              "SystemInfo / info       boot and kernel information\n"
+              "MemoryInfo / mem        firmware memory map\n"
+              "VirtualMemory / vm      page tables and translations\n"
+              "HeapInfo / heap         heap statistics\n"
+              "Uptime / ticks          timer ticks\n"
+              "DiskInfo / disks        block devices and mounts\n"
+              "Sector                  dump data-disk sectors\n"
+              "DiskTest / disktest     storage self-test\n"
+              "FormatDisk / format     format diskN and mount /diskN\n"
+              "ListDirectories         list directories in a path\n"
+              "ListFiles               list files in a path with full paths\n"
+              "FileSystemTree          print a recursive filesystem tree\n"
+              "CreateDirectory / mkdir create a directory\n"
+              "DestroyDirectory / rmdir remove a directory tree\n"
+              "ChangeWorkDirectory / cd change this terminal's directory\n"
+              "LockWorkDirectory       lock the terminal directory\n"
+              "UnlockWorkDirectory     unlock the terminal directory\n"
+              "CreateFile / mkfile     create an empty file\n"
+              "DestroyFile / rmfile    remove a file\n"
+              "CopyFile / cp           copy a file\n"
+              "CutFile / PasteFile     move a file through the clipboard\n"
+              "RenameFile / mv         rename a file\n"
+              "CopyDirectory / cpdir   copy a directory tree\n"
+              "CutDirectory / PasteDirectory  move a directory tree\n"
+              "RenameDirectory / mvdir rename a directory\n"
+              "LoadFile                load a file into a memory handle\n"
+              "StoreFile / write       overwrite a file with text\n"
+              "AppendFile / append     append text to a file\n"
+              "ShowFile / cat          print a file\n"
+              "Run / run               run a CuEx image\n"
+              "AllocateMemory / malloc allocate a memory handle\n"
+              "FreeMemory / free       free a memory handle\n"
+              "WriteMemory             write hex bytes into a handle\n"
+              "ReadMemory              read a handle\n"
+              "DumpMemory              hex dump a handle\n"
+              "CreateTask              run a command in a background task\n"
+              "DestroyTask             terminate a task\n"
+              "StopTask / ContinueTask suspend or resume a task\n"
+              "ListTasks               list tasks\n"
+              "CreateConnect           open a UDP connection\n"
+              "DestroyConnect          close a connection\n"
+              "ListConnects            list connections\n"
+              "SendConnect / RecvConnect send and receive datagrams\n"
+              "Ping / PingIPv6         ICMP echo\n"
+              "IP / ip                 show or set IPv4 configuration\n"
+              "Shutdown / Reboot / Halt\n"
+              "ReloadKernel [path]     warm-reload and refresh boot data\n"
+              "Gui                     VBE desktop with PS/2 mouse; Esc exits\n"
+              "Echo <text>\n"
+              "\n"
+              "Paths use space-separated components: . is here, .. is up,\n"
+              "... is the directory's in-memory cache file. Quote names with\n"
+              "spaces, e.g. mkdir \"/disk1/Hello Directory\".\n"
+              "Prefix a command with #N to target terminal N (0-9).\n"
+              "Wait drains the terminal queues; Terminals lists them.\n");
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_info(JobContext& context, const char*)
+{
+    if (g_boot_info == nullptr) {
+        ctx_error(context, "no boot information\n");
+        return;
+    }
+    const BootInfo& boot_info = *g_boot_info;
+    ctx_print(context, "%s %s (%s), %s\n", CUKERNEL_NAME,
+              CUKERNEL_RELEASE_STRING, CUKERNEL_CODENAME,
+              CUKERNEL_ARCH_STRING);
+    ctx_print(context, "channel        : %s (%s)\n", CUKERNEL_CHANNEL_NAME,
+              CUKERNEL_CHANNEL);
+    ctx_print(context, "stage          : %s\n", CUKERNEL_STAGE_STRING);
+    ctx_print(context, "higher half    : 0x%llx\n",
+              static_cast<unsigned long long>(HIGHER_HALF_BASE));
+    ctx_print(context, "kernel virtual : 0x%llx\n",
+              static_cast<unsigned long long>(KERNEL_ENTRY_VIRTUAL));
+    ctx_print(context, "kernel physical: 0x%llx\n",
+              static_cast<unsigned long long>(
+                  boot_info.kernel_physical_address));
+    ctx_print(context, "kernel size    : %llu bytes\n",
+              static_cast<unsigned long long>(boot_info.kernel_image_size));
+    ctx_print(context, "boot drive     : 0x%x\n", boot_info.boot_drive);
+    ctx_print(context, "idle stack     : 0x%llx\n",
+              static_cast<unsigned long long>(cpu_idle_stack_top()));
+    ctx_print(context, "timer          : %u Hz\n", timer::frequency());
+    ctx_print(context, "threads        : %u\n", thread::thread_count());
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+const char* memory_type_name(u32 type)
+{
+    switch (type) {
+    case 1:
+        return "usable";
+    case 2:
+        return "reserved";
+    case 3:
+        return "ACPI reclaim";
+    case 4:
+        return "ACPI NVS";
+    case 5:
+        return "bad";
+    default:
+        return "firmware";
+    }
+}
+
+void command_memory(JobContext& context, const char*)
+{
+    const u32 count = memory::map_count();
+    ctx_print(context, "firmware map (%u entries):\n", count);
+    for (u32 index = 0; index < count; ++index) {
+        const MemoryMapEntry* entry = memory::map_entry(index);
+        if (entry == nullptr) {
+            continue;
+        }
+        ctx_print(context, "  [%u] 0x%llx + 0x%llx  %s\n", index,
+                  static_cast<unsigned long long>(entry->base),
+                  static_cast<unsigned long long>(entry->length),
+                  memory_type_name(entry->type));
+    }
+    ctx_print(context, "total=%llu MiB usable=%llu MiB free=%llu MiB\n",
+              static_cast<unsigned long long>(memory::total_bytes() /
+                                              (1024 * 1024)),
+              static_cast<unsigned long long>(memory::usable_bytes() /
+                                              (1024 * 1024)),
+              static_cast<unsigned long long>(memory::free_frames() * 4 /
+                                              1024));
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void print_translation(JobContext& context, const char* label,
+                       u64 virtual_address)
+{
+    u64 physical = 0;
+    if (vmm::translate(virtual_address, physical)) {
+        ctx_print(context, "%s: 0x%llx -> 0x%llx\n", label,
+                  static_cast<unsigned long long>(virtual_address),
+                  static_cast<unsigned long long>(physical));
+    } else {
+        ctx_print(context, "%s: 0x%llx -> unmapped\n", label,
+                  static_cast<unsigned long long>(virtual_address));
+    }
+}
+
+void command_virtual_memory(JobContext& context, const char*)
+{
+    ctx_print(context, "%s           : 0x%llx\n", vmm::ROOT_REGISTER_NAME,
+              static_cast<unsigned long long>(vmm::pml4_frame()));
+    ctx_print(context, "table frames : %llu\n",
+              static_cast<unsigned long long>(vmm::table_frames()));
+    print_translation(context, "kernel physical", KERNEL_PHYSICAL_BASE);
+    print_translation(context, "kernel virtual", KERNEL_ENTRY_VIRTUAL);
+    print_translation(context, "heap window",
+                      heap::statistics().virtual_base);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_heap(JobContext& context, const char*)
+{
+    const heap::Statistics stats = heap::statistics();
+    ctx_print(context, "heap base   : 0x%llx\n",
+              static_cast<unsigned long long>(stats.virtual_base));
+    ctx_print(context, "mapped      : %llu bytes (%llu pages)\n",
+              static_cast<unsigned long long>(stats.mapped_bytes),
+              static_cast<unsigned long long>(stats.mapped_bytes / PAGE_SIZE));
+    ctx_print(context, "used        : %llu bytes in %llu blocks\n",
+              static_cast<unsigned long long>(stats.used_bytes),
+              static_cast<unsigned long long>(stats.allocated_blocks));
+    ctx_print(context, "free        : %llu bytes in %llu blocks (largest %llu)\n",
+              static_cast<unsigned long long>(stats.free_bytes),
+              static_cast<unsigned long long>(stats.free_blocks),
+              static_cast<unsigned long long>(stats.largest_free));
+    ctx_print(context, "allocations : %llu\n",
+              static_cast<unsigned long long>(stats.allocation_count));
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_uptime(JobContext& context, const char*)
+{
+    const u64 ticks = timer::ticks();
+    const u32 frequency = timer::frequency();
+    const u64 seconds = frequency == 0 ? 0 : ticks / frequency;
+    ctx_print(context, "ticks=%llu frequency=%u Hz elapsed=%llu s\n",
+              static_cast<unsigned long long>(ticks), frequency,
+              static_cast<unsigned long long>(seconds));
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_disks(JobContext& context, const char*)
+{
+    const u32 count = block::count();
+    if (count == 0) {
+        ctx_warn(context, "no block devices detected\n");
+        return;
+    }
+    for (u32 index = 0; index < count; ++index) {
+        const block::Device* disk = block::device(index);
+        if (disk == nullptr) {
+            continue;
+        }
+        ctx_print(context, "  %s: %llu MiB%s\n", disk->name,
+                  static_cast<unsigned long long>(
+                      disk->sector_count * block::SECTOR_SIZE /
+                      (1024 * 1024)),
+                  disk->boot ? " (boot)" : "");
+    }
+    const u32 data_count = block::data_device_count();
+    const u32 mountable =
+        data_count < fat32::MAX_VOLUMES ? data_count : fat32::MAX_VOLUMES;
+    for (u32 index = 0; index < mountable; ++index) {
+        const block::Device* disk = block::data_device(index);
+        if (disk == nullptr) {
+            continue;
+        }
+        if (fat32::mounted(index)) {
+            ctx_print(context, "disk%u -> /disk%u mounted on %s\n", index + 1,
+                      index + 1, fat32::device_name(index));
+        } else {
+            ctx_print(context, "disk%u -> /disk%u not mounted (format disk%u)\n",
+                      index + 1, index + 1, index + 1);
+        }
+    }
+    if (data_count > fat32::MAX_VOLUMES) {
+        ctx_warn(context, "%u extra data disk(s) are not mountable (limit %u)\n",
+                 data_count - fat32::MAX_VOLUMES, fat32::MAX_VOLUMES);
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void print_sector_lba(JobContext& context, block::Device& disk, u64 lba)
+{
+    u8 sector[block::SECTOR_SIZE];
+    if (!block::read(disk, lba, 1, sector)) {
+        ctx_error(context, "sector %llu: read failed\n",
+                  static_cast<unsigned long long>(lba));
+        return;
+    }
+    ctx_print(context, "sector %llu:", static_cast<unsigned long long>(lba));
+    for (u32 index = 0; index < 32; ++index) {
+        ctx_print(context, " %02x", static_cast<unsigned int>(sector[index]));
+    }
+    ctx_print(context, "\n");
+}
+
+void command_sector(JobContext& context, const char*)
+{
+    block::Device* disk = block::data_device();
+    if (disk == nullptr) {
+        ctx_error(context, "no data disk; attach a second disk\n");
+        return;
+    }
+    print_sector_lba(context, *disk, 0);
+    print_sector_lba(context, *disk, 2048);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+u32 pattern_step(u32& state)
+{
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+void fill_pattern(u8* buffer, usize bytes, u32& state)
+{
+    for (usize index = 0; index < bytes; ++index) {
+        buffer[index] = static_cast<u8>(pattern_step(state) & 0xFF);
+    }
+}
+
+bool verify_prefix(const char* path, usize bytes, u32 seed)
+{
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        return false;
+    }
+    char buffer[257];
+    u32 state = seed;
+    usize offset = 0;
+    while (offset < bytes) {
+        usize take = bytes - offset;
+        if (take > sizeof(buffer)) {
+            take = sizeof(buffer);
+        }
+        const isize got = file.read(buffer, take);
+        if (got <= 0) {
+            return false;
+        }
+        for (isize index = 0; index < got; ++index) {
+            if (static_cast<u8>(buffer[index]) !=
+                static_cast<u8>(pattern_step(state) & 0xFF)) {
+                return false;
+            }
+        }
+        offset += static_cast<usize>(got);
+    }
+    return true;
+}
+
+bool disk_fail(JobContext& context, const char* reason)
+{
+    ctx_error(context, "disk self-test: FAIL (%s)\n", reason);
+    return false;
+}
+
+bool run_disk_test(JobContext& context)
+{
+    if (!volume_ready(context, "/disk1")) {
+        return false;
+    }
+    block::Device* disk = block::data_device(0);
+    if (disk == nullptr) {
+        return disk_fail(context, "no data disk");
+    }
+
+    const char* path = "/disk1/diskcheck.bin";
+    const usize total = 8229;
+    const u32 seed = 0x9E3779B9U;
+
+    fat32::Entry entry;
+    if (fat32::lookup(path, entry)) {
+        (void)fat32::remove_file(path);
+    }
+    if (!fat32::create_file(path)) {
+        return disk_fail(context, "create");
+    }
+
+    {
+        File file(File::DiskFile, path);
+        if (!file.open()) {
+            return disk_fail(context, "open for write");
+        }
+        u32 state = seed;
+        u8 chunk[301];
+        usize written = 0;
+        while (written < total) {
+            usize take = total - written;
+            if (take > sizeof(chunk)) {
+                take = sizeof(chunk);
+            }
+            fill_pattern(chunk, take, state);
+            const isize got = file.write(chunk, take);
+            if (got != static_cast<isize>(take)) {
+                return disk_fail(context, "write");
+            }
+            written += static_cast<usize>(got);
+        }
+        if (file.size() != total) {
+            return disk_fail(context, "size after write");
+        }
+    }
+    ctx_print(context, "disk self-test: wrote %llu bytes\n",
+              static_cast<unsigned long long>(total));
+
+    fat32::unmount(0);
+    if (!fat32::mount(*disk, 0)) {
+        return disk_fail(context, "remount after write");
+    }
+    if (!fat32::lookup(path, entry) || entry.directory || entry.size != total) {
+        return disk_fail(context, "size after remount");
+    }
+    if (!verify_prefix(path, total, seed)) {
+        return disk_fail(context, "read-back content");
+    }
+    ctx_print(context, "disk self-test: remount read-back verified\n");
+
+    {
+        File file(File::DiskFile, path);
+        if (!file.open()) {
+            return disk_fail(context, "open for truncate");
+        }
+        if (!file.truncate(777) || file.size() != 777) {
+            return disk_fail(context, "truncate");
+        }
+    }
+    fat32::unmount(0);
+    if (!fat32::mount(*disk, 0)) {
+        return disk_fail(context, "remount after truncate");
+    }
+    if (!fat32::lookup(path, entry) || entry.size != 777) {
+        return disk_fail(context, "truncated size on disk");
+    }
+    if (!verify_prefix(path, 777, seed)) {
+        return disk_fail(context, "truncated content");
+    }
+    ctx_print(context, "disk self-test: truncate verified\n");
+
+    {
+        File file(File::DiskFile, path);
+        if (!file.open() || !file.seek(1000)) {
+            return disk_fail(context, "open for extend");
+        }
+        const char marker[] = "XYZ";
+        if (file.write(marker, 3) != 3 || file.size() != 1003) {
+            return disk_fail(context, "extend write");
+        }
+    }
+    fat32::unmount(0);
+    if (!fat32::mount(*disk, 0)) {
+        return disk_fail(context, "remount after extend");
+    }
+    if (!fat32::lookup(path, entry) || entry.size != 1003) {
+        return disk_fail(context, "extended size on disk");
+    }
+    {
+        File file(File::DiskFile, path);
+        char marker[4];
+        if (!file.open() || !file.seek(1000) || file.read(marker, 3) != 3 ||
+            marker[0] != 'X' || marker[1] != 'Y' || marker[2] != 'Z') {
+            return disk_fail(context, "extended content");
+        }
+    }
+    {
+        File file(File::DiskFile, path);
+        char hole[223];
+        if (!file.open() || !file.seek(777) ||
+            file.read(hole, sizeof(hole)) !=
+                static_cast<isize>(sizeof(hole))) {
+            return disk_fail(context, "hole read");
+        }
+        for (usize index = 0; index < sizeof(hole); ++index) {
+            if (hole[index] != 0) {
+                return disk_fail(context, "hole is not zero-filled");
+            }
+        }
+    }
+    ctx_print(context, "disk self-test: extend verified\n");
+
+    if (!fat32::remove_file(path)) {
+        return disk_fail(context, "remove");
+    }
+    if (fat32::lookup(path, entry)) {
+        return disk_fail(context, "file still present after remove");
+    }
+    ctx_print(context, "disk self-test: PASS\n");
+    context.severity = severity_max(context.severity, Severity::Info);
+    return true;
+}
+
+void command_disk_test(JobContext& context, const char*)
+{
+    (void)run_disk_test(context);
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem commands
+// ---------------------------------------------------------------------------
+
+bool parse_volume_number(const char* argument, u32& number)
+{
+    char token[32];
+    trim_argument(argument, token, sizeof(token));
+    const char* cursor = token;
+    if (starts_ci(cursor, "disk")) {
+        cursor += 4;
+    }
+    if (*cursor < '0' || *cursor > '9') {
+        return false;
+    }
+    u32 value = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+        value = value * 10 + static_cast<u32>(*cursor - '0');
+        if (value > fat32::MAX_VOLUMES) {
+            return false;
+        }
+        ++cursor;
+    }
+    if (value == 0 || *cursor != '\0') {
+        return false;
+    }
+    number = value;
+    return true;
+}
+
+void command_format(JobContext& context, const char* argument)
+{
+    u32 number = 0;
+    if (!parse_volume_number(argument, number)) {
+        ctx_error(context, "usage: FormatDisk diskN\n");
+        return;
+    }
+    const u32 volume_index = number - 1;
+    block::Device* disk = block::data_device(volume_index);
+    if (disk == nullptr) {
+        ctx_error(context, "disk%u does not exist\n", number);
+        return;
+    }
+    if (disk->boot) {
+        ctx_error(context, "refusing to format the boot disk\n");
+        return;
+    }
+    ctx_print(context, "formatting disk%u (%s, %llu MiB) as FAT32...\n",
+              number, disk->name,
+              static_cast<unsigned long long>(
+                  disk->sector_count * block::SECTOR_SIZE / (1024 * 1024)));
+    if (fat32::format(*disk, volume_index)) {
+        ctx_print(context, "formatted and mounted /disk%u on %s\n", number,
+                  disk->name);
+        char root[32];
+        usize position = 0;
+        root[0] = '\0';
+        append_text(root, sizeof(root), position, "/disk");
+        append_number(root, sizeof(root), position, number, 10);
+        cache_drop(root, true);
+        copy_text(context.cwd, PATH_CAPACITY, root);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "format failed: %s\n", fat32::last_error());
+    }
+}
+
+bool directory_list_callback(const fat32::Entry& entry, void* raw_context)
+{
+    if (!entry.directory) {
+        return true;
+    }
+    auto* list = static_cast<DirectoryListContext*>(raw_context);
+    char child[PATH_CAPACITY];
+    join_path(list->parent, entry.name, child, sizeof(child));
+    ctx_print(*list->context, "%s/\n", child);
+    ++list->count;
+    return true;
+}
+
+bool file_list_callback(const fat32::Entry& entry, void* raw_context)
+{
+    if (entry.directory) {
+        return true;
+    }
+    auto* list = static_cast<DirectoryListContext*>(raw_context);
+    char child[PATH_CAPACITY];
+    join_path(list->parent, entry.name, child, sizeof(child));
+    ctx_print(*list->context, "%10llu  %s\n",
+              static_cast<unsigned long long>(entry.size), child);
+    ++list->count;
+    return true;
+}
+
+void command_list_directories(JobContext& context, const char* argument)
+{
+    char path[PATH_CAPACITY];
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    DirectoryListContext list{&context, path, 0};
+    if (!fat32::list(path, directory_list_callback, &list)) {
+        ctx_error(context, "cannot list %s\n", path);
+        return;
+    }
+    if (list.count == 0) {
+        ctx_print(context, "(empty)\n");
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_list_files(JobContext& context, const char* argument)
+{
+    char path[PATH_CAPACITY];
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    DirectoryListContext list{&context, path, 0};
+    if (!fat32::list(path, file_list_callback, &list)) {
+        ctx_error(context, "cannot list %s\n", path);
+        return;
+    }
+    if (list.count == 0) {
+        ctx_print(context, "(empty)\n");
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// fat32::list walks with shared sector state, so a recursive tree walk first
+// snapshots each directory into heap memory and only then recurses.
+bool collect_directory(const char* path, fat32::Entry*& entries, u32& count)
+{
+    struct Counter {
+        u32 count;
+    };
+    Counter counter{0};
+    auto count_entry = [](const fat32::Entry&, void* raw) -> bool {
+        ++static_cast<Counter*>(raw)->count;
+        return true;
+    };
+    if (!fat32::list(path, count_entry, &counter)) {
+        return false;
+    }
+    entries = nullptr;
+    count = counter.count;
+    if (count == 0) {
+        return true;
+    }
+    entries = static_cast<fat32::Entry*>(
+        heap::allocate(count * sizeof(fat32::Entry)));
+    if (entries == nullptr) {
+        return false;
+    }
+    struct Filler {
+        fat32::Entry* entries;
+        u32 count;
+        u32 used;
+    };
+    Filler filler{entries, count, 0};
+    auto fill_entry = [](const fat32::Entry& entry, void* raw) -> bool {
+        auto* state = static_cast<Filler*>(raw);
+        if (state->used < state->count) {
+            state->entries[state->used++] = entry;
+        }
+        return true;
+    };
+    if (!fat32::list(path, fill_entry, &filler)) {
+        heap::deallocate(entries);
+        entries = nullptr;
+        count = 0;
+        return false;
+    }
+    count = filler.used;
+    return true;
+}
+
+void print_tree(JobContext& context, const char* path, u32 depth)
+{
+    if (depth > MAX_TREE_DEPTH) {
+        ctx_warn(context, "%s: directory tree is too deep\n", path);
+        return;
+    }
+    fat32::Entry* entries = nullptr;
+    u32 count = 0;
+    if (!collect_directory(path, entries, count)) {
+        ctx_error(context, "cannot enumerate %s\n", path);
+        return;
+    }
+    if (count == 0) {
+        ctx_print(context, "(empty)\n");
+    }
+    for (u32 index = 0; index < count; ++index) {
+        const fat32::Entry& entry = entries[index];
+        char line[PATH_CAPACITY];
+        usize position = 0;
+        line[0] = '\0';
+        for (u32 indent = 0; indent < depth; ++indent) {
+            append_text(line, sizeof(line), position, "  ");
+        }
+        append_text(line, sizeof(line), position, entry.name);
+        if (entry.directory) {
+            append_char(line, sizeof(line), position, '/');
+        }
+        append_char(line, sizeof(line), position, '\n');
+        ctx_print(context, "%s", line);
+        if (entry.directory) {
+            char child[PATH_CAPACITY];
+            join_path(path, entry.name, child, sizeof(child));
+            print_tree(context, child, depth + 1);
+        }
+    }
+    heap::deallocate(entries);
+}
+
+void command_filesystem_tree(JobContext& context, const char* argument)
+{
+    char path[PATH_CAPACITY];
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry root;
+    if (!fat32::lookup(path, root) || !root.directory) {
+        ctx_error(context, "not a directory: %s\n", path);
+        return;
+    }
+    ctx_print(context, "%s/\n", path);
+    print_tree(context, path, 1);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_create_directory(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: CreateDirectory <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    if (fat32::make_directory(path)) {
+        ctx_print(context, "created directory %s\n", path);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "mkdir failed: %s\n", path);
+    }
+}
+
+bool remove_tree(JobContext& context, const char* path, u32 depth,
+                 u32& removed)
+{
+    if (depth > MAX_TREE_DEPTH) {
+        ctx_error(context, "directory tree is too deep\n");
+        return false;
+    }
+    fat32::Entry entry;
+    if (!fat32::lookup(path, entry)) {
+        ctx_error(context, "no such file or directory: %s\n", path);
+        return false;
+    }
+    if (!entry.directory) {
+        if (!fat32::remove_file(path)) {
+            ctx_error(context, "cannot remove %s\n", path);
+            return false;
+        }
+        ++removed;
+        return true;
+    }
+    if (volume_of(path) != 0 && strlen(path) <= 6) {
+        ctx_error(context, "refusing to remove a volume root\n");
+        return false;
+    }
+
+    EntryBuffer* buffer = static_cast<EntryBuffer*>(heap::allocate(sizeof(EntryBuffer)));
+    if (buffer == nullptr) {
+        ctx_error(context, "out of memory\n");
+        return false;
+    }
+    buffer->count = 0;
+    buffer->overflow = false;
+    auto collect = [](const fat32::Entry& candidate, void* raw) -> bool {
+        auto* state = static_cast<EntryBuffer*>(raw);
+        if (state->count >= MAX_TREE_ENTRIES) {
+            state->overflow = true;
+            return true;
+        }
+        state->entries[state->count++] = candidate;
+        return true;
+    };
+    if (!fat32::list(path, collect, buffer) || buffer->overflow) {
+        heap::deallocate(buffer);
+        ctx_error(context, "cannot enumerate %s (too many entries?)\n", path);
+        return false;
+    }
+    for (u32 index = 0; index < buffer->count; ++index) {
+        char child[PATH_CAPACITY];
+        join_path(path, buffer->entries[index].name, child, sizeof(child));
+        if (!remove_tree(context, child, depth + 1, removed)) {
+            heap::deallocate(buffer);
+            return false;
+        }
+    }
+    heap::deallocate(buffer);
+    if (!fat32::remove_directory(path)) {
+        ctx_error(context, "cannot remove directory %s\n", path);
+        return false;
+    }
+    ++removed;
+    return true;
+}
+
+void command_destroy_directory(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: DestroyDirectory <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    u32 removed = 0;
+    if (remove_tree(context, path, 0, removed)) {
+        cache_drop(path, true);
+        ctx_print(context, "removed directory %s\n", path);
+        context.severity = severity_max(context.severity, Severity::Info);
+    }
+}
+
+void command_change_directory(JobContext& context, const char* argument)
+{
+    char path[PATH_CAPACITY];
+    if (context.locked_cwd != nullptr && *context.locked_cwd) {
+        ctx_error(context, "work directory is locked (UnlockWorkDirectory)\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry entry;
+    if (!fat32::lookup(path, entry) || !entry.directory) {
+        ctx_error(context, "not a directory: %s\n", path);
+        return;
+    }
+    copy_text(context.cwd, PATH_CAPACITY, path);
+    char display[PATH_CAPACITY];
+    display_path(path, display, sizeof(display));
+    ctx_print(context, "work directory: %s\n", display);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_lock_directory(JobContext& context, const char*)
+{
+    if (context.locked_cwd == nullptr) {
+        ctx_error(context, "this context has no work directory\n");
+        return;
+    }
+    *context.locked_cwd = true;
+    ctx_print(context, "work directory locked\n");
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_unlock_directory(JobContext& context, const char*)
+{
+    if (context.locked_cwd == nullptr) {
+        ctx_error(context, "this context has no work directory\n");
+        return;
+    }
+    *context.locked_cwd = false;
+    ctx_print(context, "work directory unlocked\n");
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_create_file(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: CreateFile <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    if (fat32::create_file(path)) {
+        ctx_print(context, "created file %s\n", path);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "mkfile failed: %s\n", path);
+    }
+}
+
+void command_destroy_file(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: DestroyFile <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    if (fat32::remove_file(path)) {
+        ctx_print(context, "removed file %s\n", path);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "rmfile failed: %s\n", path);
+    }
+}
+
+bool copy_file_impl(JobContext& context, const char* source,
+                    const char* destination, bool overwrite)
+{
+    fat32::Entry source_entry;
+    if (!fat32::lookup(source, source_entry) || source_entry.directory) {
+        ctx_error(context, "cannot read file %s\n", source);
+        return false;
+    }
+
+    char target[PATH_CAPACITY];
+    copy_text(target, sizeof(target), destination);
+    fat32::Entry target_entry;
+    if (fat32::lookup(target, target_entry) && target_entry.directory) {
+        char joined[PATH_CAPACITY];
+        join_path(target, base_name(source), joined, sizeof(joined));
+        copy_text(target, sizeof(target), joined);
+        if (fat32::lookup(target, target_entry) && target_entry.directory) {
+            ctx_error(context, "%s is a directory\n", target);
+            return false;
+        }
+    }
+    const bool exists = fat32::lookup(target, target_entry);
+    if (exists && !target_entry.directory && !overwrite) {
+        ctx_error(context, "%s already exists\n", target);
+        return false;
+    }
+    if (!exists && !fat32::create_file(target)) {
+        ctx_error(context, "cannot create %s\n", target);
+        return false;
+    }
+
+    File input(File::DiskFile, source);
+    File output(File::DiskFile, target);
+    if (!input.open() || !output.open()) {
+        ctx_error(context, "cannot open %s\n",
+                  !input.is_open() ? source : target);
+        return false;
+    }
+    if (!output.truncate(0)) {
+        ctx_error(context, "cannot truncate %s\n", target);
+        return false;
+    }
+    char buffer[512];
+    usize total = 0;
+    for (;;) {
+        const isize got = input.read(buffer, sizeof(buffer));
+        if (got < 0) {
+            ctx_error(context, "read failed: %s\n", source);
+            return false;
+        }
+        if (got == 0) {
+            break;
+        }
+        const isize wrote = output.write(buffer, static_cast<usize>(got));
+        if (wrote != got) {
+            ctx_error(context, "write failed: %s\n", target);
+            return false;
+        }
+        total += static_cast<usize>(got);
+    }
+    output.close();
+    input.close();
+    ctx_print(context, "copied %s -> %s (%llu bytes)\n", source, target,
+              static_cast<unsigned long long>(total));
+    context.severity = severity_max(context.severity, Severity::Info);
+    return true;
+}
+
+bool copy_tree_impl(JobContext& context, const char* source,
+                    const char* destination, u32 depth)
+{
+    if (depth > MAX_TREE_DEPTH) {
+        ctx_error(context, "directory tree is too deep\n");
+        return false;
+    }
+    fat32::Entry source_entry;
+    if (!fat32::lookup(source, source_entry) || !source_entry.directory) {
+        ctx_error(context, "not a directory: %s\n", source);
+        return false;
+    }
+    fat32::Entry destination_entry;
+    if (!fat32::lookup(destination, destination_entry)) {
+        if (!fat32::make_directory(destination)) {
+            ctx_error(context, "cannot create %s\n", destination);
+            return false;
+        }
+    } else if (!destination_entry.directory) {
+        ctx_error(context, "%s is not a directory\n", destination);
+        return false;
+    }
+
+    EntryBuffer* buffer = static_cast<EntryBuffer*>(heap::allocate(sizeof(EntryBuffer)));
+    if (buffer == nullptr) {
+        ctx_error(context, "out of memory\n");
+        return false;
+    }
+    buffer->count = 0;
+    buffer->overflow = false;
+    auto collect = [](const fat32::Entry& candidate, void* raw) -> bool {
+        auto* state = static_cast<EntryBuffer*>(raw);
+        if (state->count >= MAX_TREE_ENTRIES) {
+            state->overflow = true;
+            return true;
+        }
+        state->entries[state->count++] = candidate;
+        return true;
+    };
+    if (!fat32::list(source, collect, buffer) || buffer->overflow) {
+        heap::deallocate(buffer);
+        ctx_error(context, "cannot enumerate %s (too many entries?)\n",
+                  source);
+        return false;
+    }
+    for (u32 index = 0; index < buffer->count; ++index) {
+        char source_child[PATH_CAPACITY];
+        char destination_child[PATH_CAPACITY];
+        join_path(source, buffer->entries[index].name, source_child,
+                  sizeof(source_child));
+        join_path(destination, buffer->entries[index].name, destination_child,
+                  sizeof(destination_child));
+        if (buffer->entries[index].directory) {
+            if (!copy_tree_impl(context, source_child, destination_child,
+                                depth + 1)) {
+                heap::deallocate(buffer);
+                return false;
+            }
+        } else if (!copy_file_impl(context, source_child, destination_child,
+                                   true)) {
+            heap::deallocate(buffer);
+            return false;
+        }
+    }
+    heap::deallocate(buffer);
+    ctx_print(context, "copied directory %s -> %s\n", source, destination);
+    context.severity = severity_max(context.severity, Severity::Info);
+    return true;
+}
+
+void command_copy_file(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char source[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    if (!next_token(cursor, source, sizeof(source)) ||
+        !next_token(cursor, destination, sizeof(destination))) {
+        ctx_error(context, "usage: CopyFile <source> <destination>\n");
+        return;
+    }
+    char source_path[PATH_CAPACITY];
+    char destination_path[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, source, source_path, sizeof(source_path)) ||
+        !resolve_path(context.cwd, destination, destination_path,
+                      sizeof(destination_path)) ||
+        !volume_ready(context, source_path) ||
+        !volume_ready(context, destination_path)) {
+        return;
+    }
+    (void)copy_file_impl(context, source_path, destination_path, true);
+}
+
+void command_copy_directory(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char source[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    if (!next_token(cursor, source, sizeof(source)) ||
+        !next_token(cursor, destination, sizeof(destination))) {
+        ctx_error(context, "usage: CopyDirectory <source> <destination>\n");
+        return;
+    }
+    char source_path[PATH_CAPACITY];
+    char destination_path[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, source, source_path, sizeof(source_path)) ||
+        !resolve_path(context.cwd, destination, destination_path,
+                      sizeof(destination_path)) ||
+        !volume_ready(context, source_path) ||
+        !volume_ready(context, destination_path)) {
+        return;
+    }
+    (void)copy_tree_impl(context, source_path, destination_path, 0);
+}
+
+void command_cut_file(JobContext& context, const char* argument)
+{
+    if (context.term == nullptr) {
+        ctx_error(context, "clipboard is only available to terminal jobs\n");
+        return;
+    }
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0' ||
+        !resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry entry;
+    if (!fat32::lookup(path, entry) || entry.directory) {
+        ctx_error(context, "not a file: %s\n", path);
+        return;
+    }
+    copy_text(context.term->clip_path, PATH_CAPACITY, path);
+    context.term->clip_type = 1;
+    ctx_print(context, "cut file %s\n", path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_cut_directory(JobContext& context, const char* argument)
+{
+    if (context.term == nullptr) {
+        ctx_error(context, "clipboard is only available to terminal jobs\n");
+        return;
+    }
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0' ||
+        !resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry entry;
+    if (!fat32::lookup(path, entry) || !entry.directory) {
+        ctx_error(context, "not a directory: %s\n", path);
+        return;
+    }
+    copy_text(context.term->clip_path, PATH_CAPACITY, path);
+    context.term->clip_type = 2;
+    ctx_print(context, "cut directory %s\n", path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_paste_file(JobContext& context, const char* argument)
+{
+    if (context.term == nullptr || context.term->clip_type != 1) {
+        ctx_error(context, "clipboard does not hold a file (CutFile first)\n");
+        return;
+    }
+    char requested[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0' ||
+        !resolve_argument_path(context.cwd, argument, destination,
+                               sizeof(destination)) ||
+        !volume_ready(context, destination)) {
+        return;
+    }
+    fat32::Entry destination_entry;
+    if (fat32::lookup(destination, destination_entry) &&
+        destination_entry.directory) {
+        char joined[PATH_CAPACITY];
+        join_path(destination, base_name(context.term->clip_path), joined,
+                  sizeof(joined));
+        copy_text(destination, sizeof(destination), joined);
+    }
+    if (!copy_file_impl(context, context.term->clip_path, destination, false)) {
+        return;
+    }
+    if (!fat32::remove_file(context.term->clip_path)) {
+        ctx_warn(context, "copied but could not remove %s\n",
+                 context.term->clip_path);
+        return;
+    }
+    ctx_print(context, "moved %s -> %s\n", context.term->clip_path,
+              destination);
+    context.term->clip_type = 0;
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_paste_directory(JobContext& context, const char* argument)
+{
+    if (context.term == nullptr || context.term->clip_type != 2) {
+        ctx_error(context,
+                  "clipboard does not hold a directory (CutDirectory first)\n");
+        return;
+    }
+    char requested[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0' ||
+        !resolve_argument_path(context.cwd, argument, destination,
+                               sizeof(destination)) ||
+        !volume_ready(context, destination)) {
+        return;
+    }
+    fat32::Entry destination_entry;
+    if (fat32::lookup(destination, destination_entry) &&
+        destination_entry.directory) {
+        char joined[PATH_CAPACITY];
+        join_path(destination, base_name(context.term->clip_path), joined,
+                  sizeof(joined));
+        copy_text(destination, sizeof(destination), joined);
+    }
+    if (!copy_tree_impl(context, context.term->clip_path, destination, 0)) {
+        return;
+    }
+    u32 removed = 0;
+    if (!remove_tree(context, context.term->clip_path, 0, removed)) {
+        ctx_warn(context, "copied but could not remove %s\n",
+                 context.term->clip_path);
+        return;
+    }
+    ctx_print(context, "moved %s -> %s\n", context.term->clip_path,
+              destination);
+    context.term->clip_type = 0;
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_rename_file(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char source[PATH_CAPACITY];
+    char new_name[PATH_CAPACITY];
+    if (!next_token(cursor, source, sizeof(source)) ||
+        !next_token(cursor, new_name, sizeof(new_name))) {
+        ctx_error(context, "usage: RenameFile <path> <newname>\n");
+        return;
+    }
+    char source_path[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, source, source_path, sizeof(source_path)) ||
+        !volume_ready(context, source_path)) {
+        return;
+    }
+    if (new_name[0] == '/') {
+        if (!resolve_path(context.cwd, new_name, destination,
+                          sizeof(destination))) {
+            return;
+        }
+    } else {
+        char parent[PATH_CAPACITY];
+        parent_path(source_path, parent, sizeof(parent));
+        join_path(parent, new_name, destination, sizeof(destination));
+    }
+    if (!volume_ready(context, destination)) {
+        return;
+    }
+    if (!copy_file_impl(context, source_path, destination, false)) {
+        return;
+    }
+    if (!fat32::remove_file(source_path)) {
+        ctx_warn(context, "copied but could not remove %s\n", source_path);
+        return;
+    }
+    ctx_print(context, "renamed %s -> %s\n", source_path, destination);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_rename_directory(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char source[PATH_CAPACITY];
+    char new_name[PATH_CAPACITY];
+    if (!next_token(cursor, source, sizeof(source)) ||
+        !next_token(cursor, new_name, sizeof(new_name))) {
+        ctx_error(context, "usage: RenameDirectory <path> <newname>\n");
+        return;
+    }
+    char source_path[PATH_CAPACITY];
+    char destination[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, source, source_path, sizeof(source_path)) ||
+        !volume_ready(context, source_path)) {
+        return;
+    }
+    if (new_name[0] == '/') {
+        if (!resolve_path(context.cwd, new_name, destination,
+                          sizeof(destination))) {
+            return;
+        }
+    } else {
+        char parent[PATH_CAPACITY];
+        parent_path(source_path, parent, sizeof(parent));
+        join_path(parent, new_name, destination, sizeof(destination));
+    }
+    if (!volume_ready(context, destination)) {
+        return;
+    }
+    if (!copy_tree_impl(context, source_path, destination, 0)) {
+        return;
+    }
+    u32 removed = 0;
+    if (!remove_tree(context, source_path, 0, removed)) {
+        ctx_warn(context, "copied but could not remove %s\n", source_path);
+        return;
+    }
+    ctx_print(context, "renamed %s -> %s\n", source_path, destination);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void write_file(JobContext& context, const char* argument, bool append)
+{
+    char path_argument[PATH_CAPACITY];
+    char text[LINE_CAPACITY];
+    const char* cursor = argument;
+    if (!next_token(cursor, path_argument, sizeof(path_argument))) {
+        ctx_error(context, append ? "usage: AppendFile <path> <text>\n"
+                                  : "usage: StoreFile <path> <text>\n");
+        return;
+    }
+    trim_argument(cursor, text, sizeof(text));
+
+    char path[PATH_CAPACITY];
+    if (!resolve_path(context.cwd, path_argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    char cache_directory[PATH_CAPACITY];
+    if (is_cache_path(path, cache_directory, sizeof(cache_directory))) {
+        DirectoryCache* cache = cache_acquire(cache_directory);
+        const usize bytes = strlen(text);
+        if (append) {
+            if (static_cast<usize>(cache->length) + bytes > CACHE_CAPACITY) {
+                ctx_error(context, "cache file is full\n");
+                return;
+            }
+            memcpy(cache->data + cache->length, text, bytes);
+            cache->length += static_cast<u32>(bytes);
+        } else {
+            if (bytes > CACHE_CAPACITY) {
+                ctx_error(context, "cache file is full\n");
+                return;
+            }
+            memcpy(cache->data, text, bytes);
+            cache->length = static_cast<u32>(bytes);
+        }
+        ctx_print(context, "wrote %llu bytes to ...\n",
+                  static_cast<unsigned long long>(bytes));
+        context.severity = severity_max(context.severity, Severity::Info);
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    fat32::Entry existing;
+    if (fat32::lookup(path, existing)) {
+        if (existing.directory) {
+            ctx_error(context, "%s is a directory\n", path);
+            return;
+        }
+    } else if (!fat32::create_file(path)) {
+        ctx_error(context, "cannot create %s\n", path);
+        return;
+    }
+
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        ctx_error(context, "cannot open %s for writing\n", path);
+        return;
+    }
+    if (append) {
+        if (!file.seek(file.size())) {
+            ctx_error(context, "cannot seek %s\n", path);
+            return;
+        }
+    } else if (!file.truncate(0)) {
+        ctx_error(context, "cannot truncate %s\n", path);
+        return;
+    }
+
+    const usize bytes = strlen(text);
+    if (bytes != 0) {
+        const isize written = file.write(text, bytes);
+        if (written < 0 || static_cast<usize>(written) != bytes) {
+            ctx_error(context, "write failed: %s\n", path);
+            return;
+        }
+    }
+    file.close();
+    ctx_print(context, "wrote %llu bytes to %s\n",
+              static_cast<unsigned long long>(bytes), path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_store_file(JobContext& context, const char* argument)
+{
+    write_file(context, argument, false);
+}
+
+void command_append_file(JobContext& context, const char* argument)
+{
+    write_file(context, argument, true);
+}
+
+void command_show_file(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: ShowFile <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path))) {
+        ctx_error(context, "invalid path\n");
+        return;
+    }
+    char cache_directory[PATH_CAPACITY];
+    if (is_cache_path(path, cache_directory, sizeof(cache_directory))) {
+        DirectoryCache* cache = cache_lookup(cache_directory);
+        if (cache != nullptr) {
+            for (u32 index = 0; index < cache->length; ++index) {
+                console::put(cache->data[index]);
+            }
+        }
+        console::put('\n');
+        context.severity = severity_max(context.severity, Severity::Info);
+        return;
+    }
+    if (!volume_ready(context, path)) {
+        return;
+    }
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        ctx_error(context, "cannot open %s\n", path);
+        return;
+    }
+    char buffer[257];
+    for (;;) {
+        const isize got = file.read(buffer, sizeof(buffer));
+        if (got < 0) {
+            ctx_error(context, "read error\n");
+            return;
+        }
+        if (got == 0) {
+            break;
+        }
+        for (isize index = 0; index < got; ++index) {
+            console::put(buffer[index]);
+        }
+    }
+    console::put('\n');
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_run(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: Run <path.cuex>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    (void)user::run(path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_load_file(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: LoadFile <path>\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        ctx_error(context, "cannot open %s\n", path);
+        return;
+    }
+    const usize size = file.size();
+    if (size == 0 || size > 1024 * 1024) {
+        ctx_error(context, "file is empty or too large\n");
+        return;
+    }
+    i32 slot = -1;
+    for (u32 index = 0; index < MAX_MEMORY_HANDLES; ++index) {
+        if (!g_memory[index].used) {
+            slot = static_cast<i32>(index);
+            break;
+        }
+    }
+    if (slot < 0) {
+        ctx_error(context, "no free memory handle\n");
+        return;
+    }
+    u8* data = static_cast<u8*>(heap::allocate(size));
+    if (data == nullptr) {
+        ctx_error(context, "out of memory\n");
+        return;
+    }
+    usize offset = 0;
+    while (offset < size) {
+        const isize got = file.read(data + offset, size - offset);
+        if (got <= 0) {
+            heap::deallocate(data);
+            ctx_error(context, "read failed: %s\n", path);
+            return;
+        }
+        offset += static_cast<usize>(got);
+    }
+    g_memory[slot].used = true;
+    g_memory[slot].data = data;
+    g_memory[slot].size = size;
+    ctx_print(context, "loaded %s into handle %d (%llu bytes)\n", path,
+              slot + 1, static_cast<unsigned long long>(size));
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// ---------------------------------------------------------------------------
+// Memory handles
+// ---------------------------------------------------------------------------
+
+MemoryHandle* handle_by_id(u32 id)
+{
+    if (id == 0 || id > MAX_MEMORY_HANDLES) {
+        return nullptr;
+    }
+    MemoryHandle& handle = g_memory[id - 1];
+    return handle.used ? &handle : nullptr;
+}
+
+void command_allocate_memory(JobContext& context, const char* argument)
+{
+    char token[32];
+    u32 size = 0;
+    trim_argument(argument, token, sizeof(token));
+    if (!parse_u32(token, size) || size == 0 || size > 1024 * 1024) {
+        ctx_error(context, "usage: AllocateMemory <bytes>\n");
+        return;
+    }
+    i32 slot = -1;
+    for (u32 index = 0; index < MAX_MEMORY_HANDLES; ++index) {
+        if (!g_memory[index].used) {
+            slot = static_cast<i32>(index);
+            break;
+        }
+    }
+    if (slot < 0) {
+        ctx_error(context, "no free memory handle\n");
+        return;
+    }
+    u8* data = static_cast<u8*>(heap::allocate(size));
+    if (data == nullptr) {
+        ctx_error(context, "out of memory\n");
+        return;
+    }
+    memset(data, 0, size);
+    g_memory[slot].used = true;
+    g_memory[slot].data = data;
+    g_memory[slot].size = size;
+    ctx_print(context, "handle %d allocated (%u bytes)\n", slot + 1, size);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_free_memory(JobContext& context, const char* argument)
+{
+    char token[32];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    MemoryHandle* handle = parse_u32(token, id) ? handle_by_id(id) : nullptr;
+    if (handle == nullptr) {
+        ctx_error(context, "usage: FreeMemory <handle>\n");
+        return;
+    }
+    heap::deallocate(handle->data);
+    handle->used = false;
+    handle->data = nullptr;
+    handle->size = 0;
+    ctx_print(context, "handle %u freed\n", id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void dump_bytes(JobContext& context, const u8* data, usize size,
+                usize offset, usize length)
+{
+    if (offset >= size) {
+        ctx_error(context, "offset is outside the handle\n");
+        return;
+    }
+    if (length > size - offset) {
+        length = size - offset;
+    }
+    if (length > 1024) {
+        length = 1024;
+    }
+    for (usize base = 0; base < length; base += 16) {
+        ctx_print(context, "%08llx  ",
+                  static_cast<unsigned long long>(offset + base));
+        for (usize index = 0; index < 16; ++index) {
+            if (base + index < length) {
+                ctx_print(context, "%02x ",
+                          static_cast<unsigned int>(data[offset + base + index]));
+            } else {
+                ctx_print(context, "   ");
+            }
+        }
+        ctx_print(context, " |");
+        for (usize index = 0; index < 16 && base + index < length; ++index) {
+            const u8 value = data[offset + base + index];
+            console::put(value >= 0x20 && value < 0x7F
+                             ? static_cast<char>(value)
+                             : '.');
+        }
+        ctx_print(context, "|\n");
+    }
+}
+
+void command_write_memory(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char id_text[16];
+    char offset_text[16];
+    if (!next_token(cursor, id_text, sizeof(id_text)) ||
+        !next_token(cursor, offset_text, sizeof(offset_text))) {
+        ctx_error(context,
+                  "usage: WriteMemory <handle> <offset> <hex bytes>\n");
+        return;
+    }
+    u32 id = 0;
+    u32 offset = 0;
+    MemoryHandle* handle = parse_u32(id_text, id) ? handle_by_id(id) : nullptr;
+    if (handle == nullptr || !parse_u32(offset_text, offset) ||
+        offset > handle->size) {
+        ctx_error(context, "invalid handle or offset\n");
+        return;
+    }
+    u8 bytes[256];
+    const u32 count = parse_hex_bytes(cursor, bytes, sizeof(bytes));
+    if (count == 0 || offset + count > handle->size) {
+        ctx_error(context, "invalid hex data or range\n");
+        return;
+    }
+    memcpy(handle->data + offset, bytes, count);
+    ctx_print(context, "wrote %u bytes at offset %u\n", count, offset);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_read_memory(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char id_text[16];
+    char offset_text[16];
+    char length_text[16];
+    if (!next_token(cursor, id_text, sizeof(id_text))) {
+        ctx_error(context,
+                  "usage: ReadMemory <handle> [offset] [length]\n");
+        return;
+    }
+    u32 id = 0;
+    u32 offset = 0;
+    u32 length = 0;
+    MemoryHandle* handle = parse_u32(id_text, id) ? handle_by_id(id) : nullptr;
+    if (handle == nullptr) {
+        ctx_error(context, "invalid handle\n");
+        return;
+    }
+    if (next_token(cursor, offset_text, sizeof(offset_text)) &&
+        !parse_u32(offset_text, offset)) {
+        ctx_error(context, "invalid offset\n");
+        return;
+    }
+    if (next_token(cursor, length_text, sizeof(length_text)) &&
+        !parse_u32(length_text, length)) {
+        ctx_error(context, "invalid length\n");
+        return;
+    }
+    if (length == 0) {
+        length = handle->size > offset ? handle->size - offset : 0;
+    }
+    dump_bytes(context, handle->data, handle->size, offset, length);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_dump_memory(JobContext& context, const char* argument)
+{
+    command_read_memory(context, argument);
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------
+
+void task_entry(void* argument)
+{
+    const int slot = static_cast<int>(reinterpret_cast<uptr>(argument));
+    if (slot < 0 || slot >= static_cast<int>(MAX_TASKS)) {
+        return;
+    }
+    TaskRecord& task = g_tasks[slot];
+    Capture& capture = g_captures[TERMINAL_COUNT + static_cast<u32>(slot)];
+    capture_reset(capture);
+
+    JobContext context{};
+    context.terminal = -1;
+    context.capture_index = static_cast<int>(TERMINAL_COUNT) + slot;
+    context.term = nullptr;
+    context.cwd = task.cwd;
+    context.locked_cwd = &task.locked_cwd;
+    context.severity = Severity::Info;
+
+    thread::set_sink(capture_sink, &capture);
+    char line[LINE_CAPACITY];
+    copy_text(line, sizeof(line), task.command);
+    execute_line(context, line);
+    thread::set_sink(nullptr, nullptr);
+    capture_flush(capture);
+
+    task.state = 3;
+    g_info_severity = severity_max(g_info_severity, context.severity);
+    g_dirty = true;
+}
+
+TaskRecord* task_by_id(u32 id)
+{
+    for (u32 index = 0; index < MAX_TASKS; ++index) {
+        if (g_tasks[index].used &&
+            g_tasks[index].id == static_cast<int>(id)) {
+            return &g_tasks[index];
+        }
+    }
+    return nullptr;
+}
+
+void command_create_task(JobContext& context, const char* argument)
+{
+    char command[LINE_CAPACITY];
+    trim_argument(argument, command, sizeof(command));
+    if (command[0] == '\0') {
+        ctx_error(context, "usage: CreateTask <command>\n");
+        return;
+    }
+    i32 slot = -1;
+    for (u32 index = 0; index < MAX_TASKS; ++index) {
+        if (!g_tasks[index].used) {
+            slot = static_cast<i32>(index);
+            break;
+        }
+    }
+    if (slot < 0) {
+        ctx_error(context, "no free task slot\n");
+        return;
+    }
+    TaskRecord& task = g_tasks[slot];
+    task = TaskRecord{};
+    task.used = true;
+    task.id = g_next_task_id++;
+    task.state = 1;
+    task.thread_id = -1;
+    copy_text(task.command, sizeof(task.command), command);
+    copy_text(task.cwd, sizeof(task.cwd), context.cwd);
+    const char* cursor = command;
+    char name[24];
+    if (!next_token(cursor, name, sizeof(name))) {
+        copy_text(name, sizeof(name), "task");
+    }
+    copy_text(task.name, sizeof(task.name), name);
+
+    char header[LINE_CAPACITY + 32];
+    usize position = 0;
+    header[0] = '\0';
+    append_text(header, sizeof(header), position, "[task ");
+    append_number(header, sizeof(header), position,
+                  static_cast<u64>(task.id), 10);
+    append_text(header, sizeof(header), position, "] ");
+    append_text(header, sizeof(header), position, command);
+    push_log_line(header, 0x0E);
+
+    const int thread_id = thread::spawn("task", task_entry,
+                                        reinterpret_cast<void*>(
+                                            static_cast<uptr>(slot)),
+                                        WORKER_STACK);
+    if (thread_id < 0) {
+        task.used = false;
+        ctx_error(context, "cannot spawn task\n");
+        return;
+    }
+    task.thread_id = thread_id;
+    ctx_print(context, "created task %d (thread %d)\n", task.id, thread_id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_destroy_task(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    TaskRecord* task = parse_u32(token, id) ? task_by_id(id) : nullptr;
+    if (task == nullptr) {
+        ctx_error(context, "usage: DestroyTask <id>\n");
+        return;
+    }
+    if (task->thread_id >= 0) {
+        (void)thread::terminate(task->thread_id);
+    }
+    ctx_print(context, "destroyed task %u\n", id);
+    *task = TaskRecord{};
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_stop_task(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    TaskRecord* task = parse_u32(token, id) ? task_by_id(id) : nullptr;
+    if (task == nullptr || task->thread_id < 0) {
+        ctx_error(context, "usage: StopTask <id>\n");
+        return;
+    }
+    if (!thread::set_suspended(task->thread_id, true)) {
+        ctx_error(context, "task is not running\n");
+        return;
+    }
+    task->state = 2;
+    ctx_print(context, "task %u stopped\n", id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_continue_task(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    TaskRecord* task = parse_u32(token, id) ? task_by_id(id) : nullptr;
+    if (task == nullptr || task->thread_id < 0) {
+        ctx_error(context, "usage: ContinueTask <id>\n");
+        return;
+    }
+    if (!thread::set_suspended(task->thread_id, false)) {
+        ctx_error(context, "task is not running\n");
+        return;
+    }
+    task->state = 1;
+    ctx_print(context, "task %u continued\n", id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_list_tasks(JobContext& context, const char*)
+{
+    static const char* states[] = {"free", "running", "stopped", "done"};
+    bool any = false;
+    for (u32 index = 0; index < MAX_TASKS; ++index) {
+        const TaskRecord& task = g_tasks[index];
+        if (!task.used) {
+            continue;
+        }
+        any = true;
+        const char* state = task.state <= 3 ? states[task.state] : "?";
+        ctx_print(context, "task %d  thread %d  %s  %s\n", task.id,
+                  task.thread_id, state, task.command);
+    }
+    if (!any) {
+        ctx_print(context, "(no tasks)\n");
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+
+void ping_report(void* raw, u32 sequence, u32 rtt_ms, bool reply)
+{
+    auto* context = static_cast<JobContext*>(raw);
+    if (context == nullptr) {
+        return;
+    }
+    if (reply) {
+        ctx_print(*context, "reply from peer: seq=%u time=%u ms\n", sequence,
+                  rtt_ms);
+    } else {
+        ctx_print(*context, "request timeout for seq=%u\n", sequence);
+    }
+}
+
+void print_ping_stats(JobContext& context, const net::PingStats& stats)
+{
+    const u32 loss =
+        stats.sent == 0 ? 0 : ((stats.sent - stats.received) * 100) / stats.sent;
+    const u32 average =
+        stats.received == 0 ? 0 : stats.total_ms / stats.received;
+    ctx_print(context,
+              "%u packets transmitted, %u received, %u%% packet loss\n",
+              stats.sent, stats.received, loss);
+    if (stats.received != 0) {
+        ctx_print(context, "rtt min/avg/max = %u/%u/%u ms\n", stats.min_ms,
+                  average, stats.max_ms);
+    }
+}
+
+void command_ping(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char address_text[64];
+    char count_text[16];
+    if (!next_token(cursor, address_text, sizeof(address_text))) {
+        ctx_error(context, "usage: Ping <ipv4> [count]\n");
+        return;
+    }
+    u32 count = 4;
+    if (next_token(cursor, count_text, sizeof(count_text)) &&
+        (!parse_u32(count_text, count) || count == 0 || count > 100)) {
+        ctx_error(context, "invalid count\n");
+        return;
+    }
+    u32 address = 0;
+    if (!net::parse_ipv4(address_text, address)) {
+        ctx_error(context, "invalid IPv4 address: %s\n", address_text);
+        return;
+    }
+    ctx_note(context, "PING %s (%u packets)\n", address_text, count);
+    net::PingStats stats{};
+    const bool any = net::ping_ipv4(address, count, 1000, ping_report,
+                                    &context, stats);
+    print_ping_stats(context, stats);
+    if (!any) {
+        if (stats.sent == 0) {
+            ctx_error(context, "no route (ARP unresolved or no device)\n");
+        } else {
+            ctx_warn(context, "all packets were lost\n");
+        }
+    } else {
+        context.severity = severity_max(context.severity, Severity::Info);
+    }
+}
+
+void command_ping_ipv6(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char address_text[80];
+    char count_text[16];
+    if (!next_token(cursor, address_text, sizeof(address_text))) {
+        ctx_error(context, "usage: PingIPv6 <address> [count]\n");
+        return;
+    }
+    u32 count = 4;
+    if (next_token(cursor, count_text, sizeof(count_text)) &&
+        (!parse_u32(count_text, count) || count == 0 || count > 100)) {
+        ctx_error(context, "invalid count\n");
+        return;
+    }
+    u8 address[16];
+    if (!net::parse_ipv6(address_text, address)) {
+        ctx_error(context, "invalid IPv6 address: %s\n", address_text);
+        return;
+    }
+    ctx_note(context, "PING6 %s (%u packets)\n", address_text, count);
+    net::PingStats stats{};
+    const bool any = net::ping_ipv6(address, count, 1000, ping_report,
+                                    &context, stats);
+    print_ping_stats(context, stats);
+    if (!any) {
+        if (stats.sent == 0) {
+            ctx_error(context, "no route (neighbor unresolved or no device)\n");
+        } else {
+            ctx_warn(context, "all packets were lost\n");
+        }
+    } else {
+        context.severity = severity_max(context.severity, Severity::Info);
+    }
+}
+
+void command_ip(JobContext& context, const char* argument)
+{
+    char trimmed[LINE_CAPACITY];
+    trim_argument(argument, trimmed, sizeof(trimmed));
+    if (trimmed[0] != '\0') {
+        const char* cursor = trimmed;
+        char word[32];
+        next_token(cursor, word, sizeof(word));
+        if (equals_ci(word, "set")) {
+            char address_text[64];
+            char gateway_text[64];
+            if (!next_token(cursor, address_text, sizeof(address_text))) {
+                ctx_error(context, "usage: IP set <addr>[/prefix] [gateway]\n");
+                return;
+            }
+            u32 address = 0;
+            u32 prefix = 24;
+            char* slash = nullptr;
+            for (char* scan = address_text; *scan != '\0'; ++scan) {
+                if (*scan == '/') {
+                    slash = scan;
+                    break;
+                }
+            }
+            if (slash != nullptr) {
+                *slash = '\0';
+                u32 parsed = 0;
+                if (!parse_u32(slash + 1, parsed) || parsed > 32) {
+                    ctx_error(context, "invalid prefix\n");
+                    return;
+                }
+                prefix = parsed;
+            }
+            if (!net::parse_ipv4(address_text, address)) {
+                ctx_error(context, "invalid IPv4 address\n");
+                return;
+            }
+            u32 gateway = net::gateway_ipv4();
+            if (next_token(cursor, gateway_text, sizeof(gateway_text)) &&
+                !net::parse_ipv4(gateway_text, gateway)) {
+                ctx_error(context, "invalid gateway\n");
+                return;
+            }
+            const u32 mask =
+                prefix == 0 ? 0 : 0xFFFFFFFFU << (32 - prefix);
+            (void)net::set_ipv4(address, mask, gateway);
+        } else {
+            ctx_error(context, "usage: IP [set <addr>[/prefix] [gateway]]\n");
+            return;
+        }
+    }
+
+    char text[64];
+    ctx_print(context, "lo      up  127.0.0.1/8  ::1/128\n");
+    if (net::has_network_device()) {
+        net::format_ipv4(net::local_ipv4(), text, sizeof(text));
+        char mask_text[64];
+        net::format_ipv4(net::netmask_ipv4(), mask_text, sizeof(mask_text));
+        char gateway_text[64];
+        if (net::gateway_ipv4() != 0) {
+            net::format_ipv4(net::gateway_ipv4(), gateway_text,
+                             sizeof(gateway_text));
+        } else {
+            copy_text(gateway_text, sizeof(gateway_text), "none");
+        }
+        const u8* mac = net::local_mac();
+        ctx_print(context, "%s up  mac %02x:%02x:%02x:%02x:%02x:%02x  "
+                           "%s mask %s gw %s\n",
+                  net::device_name(), mac[0], mac[1], mac[2], mac[3], mac[4],
+                  mac[5], text, mask_text, gateway_text);
+        u8 ipv6[16];
+        if (net::local_ipv6(ipv6)) {
+            char ipv6_text[64];
+            net::format_ipv6(ipv6, ipv6_text, sizeof(ipv6_text));
+            ctx_print(context, "        ipv6 %s/64\n", ipv6_text);
+        }
+    } else {
+        ctx_print(context, "ne0     down (no network device)\n");
+    }
+    const net::Statistics stats = net::statistics();
+    ctx_print(context,
+              "rx %llu frames / %llu bytes, tx %llu frames / %llu bytes\n",
+              static_cast<unsigned long long>(stats.rx_frames),
+              static_cast<unsigned long long>(stats.rx_bytes),
+              static_cast<unsigned long long>(stats.tx_frames),
+              static_cast<unsigned long long>(stats.tx_bytes));
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_create_connect(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char address_text[64];
+    char port_text[16];
+    if (!next_token(cursor, address_text, sizeof(address_text)) ||
+        !next_token(cursor, port_text, sizeof(port_text))) {
+        ctx_error(context, "usage: CreateConnect <ipv4> <port>\n");
+        return;
+    }
+    u32 address = 0;
+    u32 port = 0;
+    if (!net::parse_ipv4(address_text, address) ||
+        !parse_u32(port_text, port) || port == 0 || port > 65535) {
+        ctx_error(context, "invalid address or port\n");
+        return;
+    }
+    const int id = net::create_connection(address, static_cast<u16>(port));
+    if (id == 0) {
+        ctx_error(context, "no free connection slots\n");
+        return;
+    }
+    net::ConnectionInfo info{};
+    if (net::connection_info(id, info)) {
+        char text[64];
+        net::format_ipv4(info.remote_ip, text, sizeof(text));
+        ctx_print(context, "connection %d -> %s:%u (udp, local %u)\n", id,
+                  text, info.remote_port, info.local_port);
+    } else {
+        ctx_print(context, "connection %d created\n", id);
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_destroy_connect(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    if (!parse_u32(token, id) || !net::destroy_connection(static_cast<int>(id))) {
+        ctx_error(context, "usage: DestroyConnect <id>\n");
+        return;
+    }
+    ctx_print(context, "connection %u destroyed\n", id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_list_connects(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    if (token[0] != '\0') {
+        net::ConnectionInfo info{};
+        if (!parse_u32(token, id) || !net::connection_info(static_cast<int>(id),
+                                                          info)) {
+            ctx_error(context, "no such connection\n");
+            return;
+        }
+        char text[64];
+        net::format_ipv4(info.remote_ip, text, sizeof(text));
+        ctx_print(context,
+                  "connection %d -> %s:%u local %u sent %u recv %u drop %u\n",
+                  info.id, text, info.remote_port, info.local_port, info.sent,
+                  info.received, info.dropped);
+        context.severity = severity_max(context.severity, Severity::Info);
+        return;
+    }
+    bool any = false;
+    for (u32 index = 0; index < net::MAX_CONNECTIONS; ++index) {
+        net::ConnectionInfo info{};
+        if (!net::connection_at(index, info)) {
+            continue;
+        }
+        any = true;
+        char text[64];
+        net::format_ipv4(info.remote_ip, text, sizeof(text));
+        ctx_print(context,
+                  "connection %d -> %s:%u local %u sent %u recv %u drop %u\n",
+                  info.id, text, info.remote_port, info.local_port, info.sent,
+                  info.received, info.dropped);
+    }
+    if (!any) {
+        ctx_print(context, "(no connections)\n");
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_send_connect(JobContext& context, const char* argument)
+{
+    const char* cursor = argument;
+    char id_text[16];
+    if (!next_token(cursor, id_text, sizeof(id_text))) {
+        ctx_error(context, "usage: SendConnect <id> <text>\n");
+        return;
+    }
+    u32 id = 0;
+    if (!parse_u32(id_text, id)) {
+        ctx_error(context, "invalid connection id\n");
+        return;
+    }
+    char text[512];
+    trim_argument(cursor, text, sizeof(text));
+    const usize length = strlen(text);
+    if (!net::send_connection(static_cast<int>(id), text, length)) {
+        ctx_error(context, "send failed\n");
+        return;
+    }
+    ctx_print(context, "sent %llu bytes on connection %u\n",
+              static_cast<unsigned long long>(length), id);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_recv_connect(JobContext& context, const char* argument)
+{
+    char token[16];
+    u32 id = 0;
+    trim_argument(argument, token, sizeof(token));
+    if (!parse_u32(token, id)) {
+        ctx_error(context, "usage: RecvConnect <id>\n");
+        return;
+    }
+    u8 buffer[256];
+    u32 total = 0;
+    for (u32 index = 0; index < 4; ++index) {
+        const usize got = net::receive_connection(static_cast<int>(id), buffer,
+                                                  sizeof(buffer) - 1);
+        if (got == 0) {
+            break;
+        }
+        buffer[got] = '\0';
+        ctx_print(context, "datagram %u (%llu bytes): %s\n", total + 1,
+                  static_cast<unsigned long long>(got),
+                  reinterpret_cast<const char*>(buffer));
+        ++total;
+    }
+    if (total == 0) {
+        ctx_print(context, "(no datagrams)\n");
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// ---------------------------------------------------------------------------
+// System commands
+// ---------------------------------------------------------------------------
+
+void command_shutdown(JobContext& context, const char*)
+{
+    ctx_print(context, "Powering off...\n");
+    cpu_shutdown();
+}
+
+void command_reboot(JobContext& context, const char*)
+{
+    ctx_print(context, "Resetting machine...\n");
+    cpu_reboot();
+}
+
+void command_halt(JobContext& context, const char*)
+{
+    ctx_print(context, "System halted.\n");
+    cpu_cli();
+    cpu_halt_forever();
+}
+
+void command_reload_kernel(JobContext& context, const char* argument)
+{
+    char path[PATH_CAPACITY];
+    char requested[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    const char* source = nullptr;
+    if (requested[0] != '\0') {
+        if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+            !volume_ready(context, path)) {
+            return;
+        }
+        source = path;
+    }
+
+    g_reload_state = ReloadState::Pending;
+    g_dirty = true;
+    ctx_note(context, "reload: staging kernel image\n");
+    thread::yield();
+
+    if (g_boot_info == nullptr) {
+        g_reload_state = ReloadState::None;
+        ctx_error(context, "reload: no boot information\n");
+        return;
+    }
+    g_reload_state = ReloadState::Refreshing;
+    g_dirty = true;
+    ctx_note(context, "reload: refreshing kernel data\n");
+    thread::yield();
+    ctx_note(context, "reload: entering new kernel\n");
+    thread::yield();
+
+    if (!reload::kernel_image(*g_boot_info, source)) {
+        g_reload_state = ReloadState::None;
+        ctx_error(context,
+                  "reload failed; supply a CuKernel image with "
+                  "ReloadKernel <path>\n");
+        return;
+    }
+    g_reload_state = ReloadState::None;
+}
+
+void command_echo(JobContext& context, const char* argument)
+{
+    char text[LINE_CAPACITY];
+    trim_argument(argument, text, sizeof(text));
+    ctx_print(context, "%s\n", text);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+const CommandEntry* find_command(const char* name)
+{
+    for (usize index = 0; index < sizeof(COMMANDS) / sizeof(COMMANDS[0]);
+         ++index) {
+        const CommandEntry& entry = COMMANDS[index];
+        if (equals_ci(name, entry.name) ||
+            (entry.alias != nullptr && equals_ci(name, entry.alias))) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+void execute_line(JobContext& context, char* line)
+{
+    const char* cursor = line;
+    skip_spaces(cursor);
+    if (*cursor == '\0') {
+        return;
+    }
+    char command[64];
+    usize length = 0;
+    while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t') {
+        if (length + 1 < sizeof(command)) {
+            command[length++] = *cursor;
+        }
+        ++cursor;
+    }
+    command[length] = '\0';
+    skip_spaces(cursor);
+    const char* argument = cursor;
+
+    const CommandEntry* entry = find_command(command);
+    if (entry == nullptr) {
+        ctx_error(context, "unknown command: %s\n", command);
+        return;
+    }
+    if (entry->filesystem) {
+        FsGuard guard(context);
+        entry->handler(context, argument);
+    } else {
+        entry->handler(context, argument);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal queues and workers
+// ---------------------------------------------------------------------------
+
+u32 queue_size(const Terminal& terminal)
+{
+    return (terminal.tail + JOB_CAPACITY - terminal.head) % JOB_CAPACITY;
+}
+
+bool enqueue_job(u32 terminal_index, const char* line)
+{
+    Terminal& terminal = g_terminals[terminal_index];
+    const u32 next = (terminal.tail + 1) % JOB_CAPACITY;
+    if (next == terminal.head) {
+        return false;
+    }
+    Job& job = terminal.jobs[terminal.tail];
+    copy_text(job.line, sizeof(job.line), line);
+    job.sequence = g_next_sequence++;
+    terminal.tail = next;
+    return true;
+}
+
+bool dequeue_job(u32 terminal_index, Job& job)
+{
+    Terminal& terminal = g_terminals[terminal_index];
+    if (terminal.head == terminal.tail) {
+        return false;
+    }
+    job = terminal.jobs[terminal.head];
+    terminal.head = (terminal.head + 1) % JOB_CAPACITY;
+    return true;
+}
+
+void worker_entry(void* argument)
+{
+    const u32 index = static_cast<u32>(reinterpret_cast<uptr>(argument));
+    Terminal& terminal = g_terminals[index];
+    Capture& capture = g_captures[index];
+
+    for (;;) {
+        Job job;
+        if (!dequeue_job(index, job)) {
+            thread::yield();
+            continue;
+        }
+        terminal.running = true;
+
+        char header[LINE_CAPACITY + 24];
+        usize position = 0;
+        header[0] = '\0';
+        append_text(header, sizeof(header), position, "[t");
+        append_number(header, sizeof(header), position, index, 10);
+        append_text(header, sizeof(header), position, "] ");
+        append_text(header, sizeof(header), position, job.line);
+        push_log_line(header, 0x0E);
+
+        capture_reset(capture);
+        JobContext context{};
+        context.terminal = static_cast<int>(index);
+        context.capture_index = static_cast<int>(index);
+        context.term = &terminal;
+        context.cwd = terminal.cwd;
+        context.locked_cwd = &terminal.locked_cwd;
+        context.severity = Severity::Info;
+
+        thread::set_sink(capture_sink, &capture);
+        execute_line(context, job.line);
+        thread::set_sink(nullptr, nullptr);
+        capture_flush(capture);
+
+        terminal.running = false;
+        ++terminal.completed;
+        if (static_cast<u32>(context.severity) >=
+            static_cast<u32>(Severity::Error)) {
+            ++terminal.failed;
+        }
+        g_info_severity = context.severity;
+        g_dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TUI
+// ---------------------------------------------------------------------------
+
+console::Color severity_color(Severity severity)
+{
+    switch (severity) {
+    case Severity::Info:
+        return console::Color::LightGreen;
+    case Severity::Warning:
+        return console::Color::Yellow;
+    case Severity::Error:
+        return console::Color::Brown;
+    case Severity::Crash:
+        return console::Color::LightRed;
+    default:
+        return console::Color::DarkGray;
+    }
+}
+
+console::Color reload_color(ReloadState state)
+{
+    switch (state) {
+    case ReloadState::Pending:
+        return console::Color::LightRed;
+    case ReloadState::Refreshing:
+        return console::Color::Yellow;
+    default:
+        return console::Color::LightGreen;
+    }
+}
+
+void render_workdir()
+{
+    char line[MAX_LOG_WIDTH];
+    for (u32 index = 0; index < g_log_width; ++index) {
+        line[index] = ' ';
+    }
+    char display[PATH_CAPACITY];
+    display_path(g_terminals[g_focus].cwd, display, sizeof(display));
+    char content[MAX_LOG_WIDTH + 1];
+    usize position = 0;
+    content[0] = '\0';
+    append_text(content, sizeof(content), position, "WorkDirectory: ");
+    append_text(content, sizeof(content), position, display);
+    char tag[24];
+    usize tag_position = 0;
+    tag[0] = '\0';
+    append_text(tag, sizeof(tag), tag_position, "[t");
+    append_number(tag, sizeof(tag), tag_position, g_focus, 10);
+    append_char(tag, sizeof(tag), tag_position, ']');
+    const usize content_length = strlen(content);
+    for (usize index = 0; index < content_length && index < g_log_width;
+         ++index) {
+        line[index] = content[index];
+    }
+    const usize tag_length = strlen(tag);
+    const usize tag_start = static_cast<usize>(g_log_width) - tag_length;
+    for (usize index = 0; index < tag_length; ++index) {
+        line[tag_start + index] = tag[index];
+    }
+    console::draw_text(ROW_WORKDIR, 0, line, g_log_width,
+                       console::Color::LightCyan, console::Color::Black);
+}
+
+void render_separators()
+{
+    char line[MAX_LOG_WIDTH];
+    for (u32 index = 0; index < g_log_width; ++index) {
+        line[index] = '=';
+    }
+    console::draw_text(g_row_separator_top, 0, line, g_log_width,
+                       console::Color::DarkGray, console::Color::Black);
+    console::draw_text(g_row_separator_bottom, 0, line, g_log_width,
+                       console::Color::DarkGray, console::Color::Black);
+}
+
+void render_input()
+{
+    char line[MAX_LOG_WIDTH];
+    for (u32 index = 0; index < g_log_width; ++index) {
+        line[index] = ' ';
+    }
+    line[0] = '>';
+    line[1] = ' ';
+    for (u32 index = 0; index < g_input_length &&
+                         index + 2 < g_log_width;
+         ++index) {
+        line[index + 2] = g_input[index];
+    }
+    console::draw_text(g_row_input, 0, line, g_log_width,
+                       console::Color::White, console::Color::Black);
+
+    usize caret = 2 + static_cast<usize>(g_input_length);
+    if (caret >= g_log_width) {
+        caret = g_log_width - 1;
+    }
+    console::set_cursor(g_row_input, caret);
+}
+
+void render_status()
+{
+    char spaces[MAX_LOG_WIDTH];
+    for (u32 index = 0; index < g_log_width; ++index) {
+        spaces[index] = ' ';
+    }
+    console::draw_text(g_row_status, 0, spaces, g_log_width,
+                       console::Color::LightGray, console::Color::Black);
+
+    const console::Color info = severity_color(g_info_severity);
+    console::draw_text(g_row_status, 0, "%", 1, info, console::Color::Black);
+
+    char count[24];
+    usize position = 0;
+    count[0] = '\0';
+    append_number(count, sizeof(count), position, g_info_count, 10);
+    console::draw_text(g_row_status, 1, count, strlen(count),
+                       console::Color::LightGray, console::Color::Black);
+
+    char hint[40];
+    usize hint_position = 0;
+    hint[0] = '\0';
+    append_text(hint, sizeof(hint), hint_position, "t");
+    append_number(hint, sizeof(hint), hint_position, g_focus, 10);
+    append_text(hint, sizeof(hint), hint_position, " q");
+    append_number(hint, sizeof(hint), hint_position,
+                  queue_size(g_terminals[g_focus]), 10);
+    if (g_log_width > 40) {
+        console::draw_text(g_row_status, 34, hint, strlen(hint),
+                           console::Color::DarkGray, console::Color::Black);
+    }
+
+    const console::Color kernel = reload_color(g_reload_state);
+    console::draw_text(g_row_status, g_log_width - 2, "#", 1, kernel,
+                       console::Color::Black);
+    char state = static_cast<char>('0' + static_cast<u32>(g_reload_state));
+    console::draw_text(g_row_status, g_log_width - 1, &state, 1, kernel,
+                       console::Color::Black);
+}
+
+void render_log()
+{
+    for (u32 row = 0; row < g_log_rows; ++row) {
+        char buffer[MAX_LOG_WIDTH];
+        u8 attribute = 0x07;
+        bool has_line = false;
+        const int line_number =
+            static_cast<int>(g_log_count) - static_cast<int>(g_log_rows) +
+            static_cast<int>(row);
+        if (line_number >= 0) {
+            const u32 index =
+                (g_log_head + static_cast<u32>(line_number)) % LOG_LINES;
+            const LogLine& line = g_log[index];
+            for (u32 column = 0; column < g_log_width; ++column) {
+                buffer[column] = column < line.length ? line.text[column] : ' ';
+            }
+            attribute = line.attribute;
+            has_line = true;
+        } else {
+            for (u32 column = 0; column < g_log_width; ++column) {
+                buffer[column] = ' ';
+            }
+        }
+        if (!has_line) {
+            attribute = 0x07;
+        }
+        const bool changed =
+            !g_displayed_valid[row] ||
+            memcmp(g_displayed[row], buffer, g_log_width) != 0 ||
+            g_displayed_attribute[row] != attribute;
+        if (!changed) {
+            continue;
+        }
+        console::Color color = static_cast<console::Color>(attribute & 0x0F);
+        if ((attribute & 0x0F) == 0) {
+            color = console::Color::LightGray;
+        }
+        console::draw_text(ROW_LOG_TOP + row, 0, buffer, g_log_width, color,
+                           console::Color::Black);
+        memcpy(g_displayed[row], buffer, g_log_width);
+        g_displayed_attribute[row] = attribute;
+        g_displayed_valid[row] = true;
+    }
+}
+
+// Fit the shell layout to the console backend. The log area absorbs the
+// remaining rows between the work-directory line and the fixed bottom rows,
+// so a tall GOP framebuffer shows more history instead of leaving it black.
+void update_geometry()
+{
+    u32 columns = static_cast<u32>(console::columns());
+    u32 rows = static_cast<u32>(console::rows());
+    if (columns < MIN_COLUMNS) {
+        columns = MIN_COLUMNS;
+    }
+    if (columns > MAX_LOG_WIDTH) {
+        columns = MAX_LOG_WIDTH;
+    }
+    if (rows < MIN_ROWS) {
+        rows = MIN_ROWS;
+    }
+    if (rows > MAX_LOG_ROWS + FIXED_ROWS) {
+        rows = MAX_LOG_ROWS + FIXED_ROWS;
+    }
+
+    g_log_width = columns;
+    g_log_rows = rows - FIXED_ROWS;
+    g_row_separator_top = g_log_rows + 1;
+    g_row_input = g_log_rows + 2;
+    g_row_separator_bottom = g_log_rows + 3;
+    g_row_status = g_log_rows + 4;
+}
+
+void render_all()
+{
+    console::clear();
+    for (u32 row = 0; row < g_log_rows; ++row) {
+        g_displayed_valid[row] = false;
+    }
+    render_separators();
+    render_log();
+    render_workdir();
+    render_input();
+    render_status();
+    g_dirty = false;
+}
+
+void render_if_dirty()
+{
+    if (!g_dirty) {
+        return;
+    }
+    render_log();
+    render_workdir();
+    render_status();
+    g_dirty = false;
+}
+
+void add_history(const char* line)
+{
+    copy_text(g_history[g_history_next], LINE_CAPACITY, line);
+    g_history_next = (g_history_next + 1) % HISTORY_LINES;
+    if (g_history_count < HISTORY_LINES) {
+        ++g_history_count;
+    }
+}
+
+void wait_for_idle()
+{
+    const u64 frequency = timer::frequency();
+    const u64 timeout =
+        frequency == 0 ? 0 : (frequency * 30);
+    const u64 deadline = timer::ticks() + timeout;
+    for (;;) {
+        bool idle = true;
+        for (u32 index = 0; index < TERMINAL_COUNT; ++index) {
+            if (g_terminals[index].running ||
+                queue_size(g_terminals[index]) != 0) {
+                idle = false;
+                break;
+            }
+        }
+        if (idle) {
+            break;
+        }
+        if (timeout != 0 && timer::ticks() >= deadline) {
+            main_log("[idle timeout]\n");
+            g_info_severity = severity_max(g_info_severity, Severity::Error);
+            return;
+        }
+        thread::yield();
+        render_if_dirty();
+    }
+    main_log("[idle]\n");
+    g_info_severity = severity_max(g_info_severity, Severity::Info);
+}
+
+void clear_log()
+{
+    g_log_head = 0;
+    g_log_count = 0;
+    g_info_count = 0;
+    g_info_severity = Severity::None;
+    for (u32 row = 0; row < g_log_rows; ++row) {
+        g_displayed_valid[row] = false;
+    }
+    push_log_line("log cleared", 0x07);
+    g_dirty = true;
+}
+
+void list_terminals()
+{
+    main_log("id  cwd                             queue run ok  fail thread\n");
+    for (u32 index = 0; index < TERMINAL_COUNT; ++index) {
+        const Terminal& terminal = g_terminals[index];
+        char display[PATH_CAPACITY];
+        display_path(terminal.cwd, display, sizeof(display));
+        main_log("%u   %s  q%u run=%c ok=%u fail=%u thread=%d\n", index,
+                 display, queue_size(terminal),
+                 terminal.running ? 'y' : 'n', terminal.completed,
+                 terminal.failed, terminal.thread_id);
+    }
+}
+
+void handle_meta_command(const char* command, const char* argument)
+{
+    if (equals_ci(command, "Wait") || equals_ci(command, "Sync")) {
+        wait_for_idle();
+    } else if (equals_ci(command, "Clear")) {
+        clear_log();
+        render_all();
+    } else if (equals_ci(command, "Terminals") ||
+               equals_ci(command, "ps")) {
+        list_terminals();
+    } else if (equals_ci(command, "Focus")) {
+        char token[16];
+        trim_argument(argument, token, sizeof(token));
+        u32 index = 0;
+        if (!parse_u32(token, index) || index >= TERMINAL_COUNT) {
+            main_log("usage: Focus <0-9>\n");
+            return;
+        }
+        g_focus = index;
+        main_log("focus: terminal %u\n", index);
+        g_dirty = true;
+    } else if (equals_ci(command, "History")) {
+        for (u32 index = 0; index < g_history_count; ++index) {
+            const u32 position =
+                (g_history_next + HISTORY_LINES - 1 - index) % HISTORY_LINES;
+            main_log("%u  %s\n", g_history_count - index,
+                     g_history[position]);
+        }
+    } else if (equals_ci(command, "Gui")) {
+        if (g_boot_info == nullptr || !gui::available(*g_boot_info)) {
+            main_log("GUI unavailable: firmware supplied no framebuffer\n");
+        } else {
+            gui::run(*g_boot_info);
+            console::clear();
+            render_all();
+            main_log("GUI closed, back to CuShell\n");
+        }
+        g_dirty = true;
+    }
+}
+
+bool is_meta_command(const char* command)
+{
+    return equals_ci(command, "Wait") || equals_ci(command, "Sync") ||
+           equals_ci(command, "Clear") || equals_ci(command, "Terminals") ||
+           equals_ci(command, "ps") || equals_ci(command, "Focus") ||
+           equals_ci(command, "History") || equals_ci(command, "Gui");
+}
+
+u32 choose_terminal()
+{
+    u32 best = g_round_robin % TERMINAL_COUNT;
+    u32 best_depth = queue_size(g_terminals[best]);
+    for (u32 offset = 1; offset < TERMINAL_COUNT; ++offset) {
+        const u32 index = (g_round_robin + offset) % TERMINAL_COUNT;
+        const u32 depth = queue_size(g_terminals[index]);
+        if (depth < best_depth) {
+            best = index;
+            best_depth = depth;
+            if (depth == 0) {
+                break;
+            }
+        }
+    }
+    g_round_robin = (best + 1) % TERMINAL_COUNT;
+    return best;
+}
+
+void submit_line(char* line)
+{
+    while (*line == ' ' || *line == '\t') {
+        ++line;
+    }
+    usize length = strlen(line);
+    while (length != 0 && (line[length - 1] == ' ' || line[length - 1] == '\t')) {
+        line[--length] = '\0';
+    }
+    if (length == 0) {
+        return;
+    }
+    add_history(line);
+
+    u32 target = g_focus;
+    bool targeted = false;
+    char* cursor = line;
+    if (*cursor == '#') {
+        ++cursor;
+        u32 number = 0;
+        u32 digits = 0;
+        while (*cursor >= '0' && *cursor <= '9') {
+            number = number * 10 + static_cast<u32>(*cursor - '0');
+            ++digits;
+            ++cursor;
+        }
+        if (digits == 0 || number >= TERMINAL_COUNT) {
+            main_log("invalid terminal selector (use #0-#9)\n");
+            g_info_severity = severity_max(g_info_severity, Severity::Error);
+            return;
+        }
+        target = number;
+        targeted = true;
+        g_focus = number;
+        while (*cursor == ' ' || *cursor == '\t') {
+            ++cursor;
+        }
+    }
+
+    char command[64];
+    usize command_length = 0;
+    const char* scan = cursor;
+    while (*scan != '\0' && *scan != ' ' && *scan != '\t') {
+        if (command_length + 1 < sizeof(command)) {
+            command[command_length++] = *scan;
+        }
+        ++scan;
+    }
+    command[command_length] = '\0';
+    skip_spaces(scan);
+    const char* argument = scan;
+
+    if (is_meta_command(command)) {
+        handle_meta_command(command, argument);
+        g_dirty = true;
+        return;
+    }
+
+    if (!targeted) {
+        target = choose_terminal();
+    }
+    if (!enqueue_job(target, cursor)) {
+        main_log("terminal %u queue is full\n", target);
+        g_info_severity = severity_max(g_info_severity, Severity::Error);
+        return;
+    }
+    g_dirty = true;
+}
+
+void initialize_terminals()
+{
+    for (u32 index = 0; index < TERMINAL_COUNT; ++index) {
+        Terminal& terminal = g_terminals[index];
+        terminal = Terminal{};
+        copy_text(terminal.cwd, PATH_CAPACITY, "/disk1");
+        terminal.locked_cwd = false;
+        terminal.clip_type = 0;
+        terminal.thread_id = -1;
+    }
+    for (u32 slot = 0; slot < MAX_TASKS; ++slot) {
+        g_tasks[slot] = TaskRecord{};
+    }
+    for (u32 index = 0; index < MAX_MEMORY_HANDLES; ++index) {
+        g_memory[index] = MemoryHandle{};
+    }
+}
+
+} // namespace
+
+void run(const BootInfo& boot_info)
+{
+    g_boot_info = &boot_info;
+    update_geometry();
+    initialize_terminals();
+    g_info_severity = Severity::None;
+    g_reload_state = ReloadState::None;
+    g_info_count = 0;
+    g_log_head = 0;
+    g_log_count = 0;
+    g_dirty = true;
+    g_focus = 0;
+    g_round_robin = 0;
+    g_next_sequence = 1;
+    g_next_task_id = 1;
+    g_fs_owner = -1;
+    g_input_length = 0;
+    g_history_count = 0;
+    g_history_next = 0;
+
+    for (u32 index = 0; index < TERMINAL_COUNT; ++index) {
+        g_terminals[index].thread_id =
+            thread::spawn("terminal", worker_entry,
+                          reinterpret_cast<void*>(static_cast<uptr>(index)),
+                          WORKER_STACK);
+    }
+
+    console::reset_color();
+    render_all();
+    push_log_line("CuShell ready: 10 terminal threads, type Help", 0x0B);
+    push_log_line("#N targets a terminal; Wait drains the queues", 0x0B);
+    g_dirty = true;
+    render_if_dirty();
+
+    bool ignore_line_feed = false;
+    for (;;) {
+        render_if_dirty();
+
+        char value = 0;
+        bool available = keyboard::poll(value);
+        if (!available) {
+            available = serial::poll(value);
+        }
+
+        if (!available) {
+            net::poll();
+            thread::yield();
+            continue;
+        }
+
+        if (value == '\r' || value == '\n') {
+            if (value == '\n' && ignore_line_feed) {
+                ignore_line_feed = false;
+                continue;
+            }
+            ignore_line_feed = (value == '\r');
+            g_input[g_input_length] = '\0';
+            submit_line(g_input);
+            g_input_length = 0;
+            g_input[0] = '\0';
+            render_input();
+            render_if_dirty();
+            thread::yield();
+            continue;
+        }
+
+        ignore_line_feed = false;
+        if (value == '\b' || static_cast<u8>(value) == 0x7F) {
+            if (g_input_length != 0) {
+                --g_input_length;
+                g_input[g_input_length] = '\0';
+                render_input();
+            }
+            thread::yield();
+            continue;
+        }
+
+        if (static_cast<u8>(value) == 0x0C) {
+            clear_log();
+            render_all();
+            thread::yield();
+            continue;
+        }
+
+        if (value >= 0x20 && value < 0x7F) {
+            if (g_input_length + 1 < LINE_CAPACITY) {
+                g_input[g_input_length++] = value;
+                g_input[g_input_length] = '\0';
+                render_input();
+            }
+        }
+        thread::yield();
+    }
+}
+
+} // namespace shell
+} // namespace cu

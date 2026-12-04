@@ -1,0 +1,989 @@
+#include "cuformat.hpp"
+#include "heap.hpp"
+#include "lib.hpp"
+#include "types.hpp"
+
+namespace cu {
+namespace cuformat {
+
+namespace {
+
+constexpr u8 MXA_MAGIC[8] = {'M', 'X', 'A', 0, 0, 0, 0, 0};
+constexpr u64 MXA_FIXED_HEADER_SIZE = 40;
+constexpr u64 MXA_BLOCK_HEADER_SIZE = 8;
+constexpr u16 MXA_VERSION = 1;
+constexpr u16 MXA_FEATURE_ENCRYPTED = 1 << 0;
+constexpr u16 MXA_FEATURE_MULTIVOLUME = 1 << 2;
+
+constexpr u8 CUEX_MAGIC[8] = {'C', 'U', 'E', 'X', 0, 0, 0, 0};
+constexpr u32 CUMF_MAGIC = 0x464D5543; // 'CUMF'
+constexpr u16 CUEX_FORMAT_VERSION = 1;
+constexpr u16 CUEX_KIND_EXECUTABLE = 1;
+constexpr u16 CUEX_HEADER_SIZE = 64;
+constexpr u16 CUEX_FLAG_SIGNED = 0x1;
+constexpr u16 CUEX_FLAG_PIE = 0x2;
+constexpr u16 CUEX_FLAG_STRIPPED = 0x4;
+constexpr u32 CUEX_MANIFEST_HEADER_SIZE = 96;
+constexpr u32 CUEX_SEGMENT_RECORD_SIZE = 40;
+constexpr u32 CUEX_SYMBOL_RECORD_SIZE = 32;
+
+char g_error[192] = "no error";
+
+bool fail(const char* message)
+{
+    usize index = 0;
+    if (message != nullptr) {
+        while (message[index] != '\0' && index + 1 < sizeof(g_error)) {
+            g_error[index] = message[index];
+            ++index;
+        }
+    }
+    g_error[index] = '\0';
+    return false;
+}
+
+u16 read_u16(const u8* data, usize offset)
+{
+    return static_cast<u16>(data[offset]) |
+           static_cast<u16>(static_cast<u16>(data[offset + 1]) << 8);
+}
+
+u32 read_u32(const u8* data, usize offset)
+{
+    return static_cast<u32>(data[offset]) |
+           (static_cast<u32>(data[offset + 1]) << 8) |
+           (static_cast<u32>(data[offset + 2]) << 16) |
+           (static_cast<u32>(data[offset + 3]) << 24);
+}
+
+u64 read_u64(const u8* data, usize offset)
+{
+    u64 value = 0;
+    for (u32 index = 0; index < 8; ++index) {
+        value |= static_cast<u64>(data[offset + index]) << (index * 8);
+    }
+    return value;
+}
+
+bool is_power_of_two(u64 value)
+{
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+const char* string_at(const u8* table, usize size, u32 offset)
+{
+    if (table == nullptr || offset >= size) {
+        return nullptr;
+    }
+    usize length = 0;
+    while (static_cast<usize>(offset) + length < size) {
+        if (table[offset + length] == '\0') {
+            return reinterpret_cast<const char*>(table + offset);
+        }
+        ++length;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal definite-length CBOR reader (the MXA writer emits canonical CBOR)
+// ---------------------------------------------------------------------------
+
+struct CborReader {
+    const u8* data;
+    usize size;
+    usize position;
+    u32 depth;
+
+    bool read_byte(u8& value)
+    {
+        if (position >= size) {
+            return fail("CBOR: unexpected end of input");
+        }
+        value = data[position++];
+        return true;
+    }
+
+    bool read_argument(u8 additional, u64& value)
+    {
+        if (additional < 24) {
+            value = additional;
+            return true;
+        }
+        if (additional == 24) {
+            u8 byte = 0;
+            if (!read_byte(byte)) {
+                return false;
+            }
+            value = byte;
+            return true;
+        }
+        if (additional == 25 || additional == 26 || additional == 27) {
+            const u32 bytes = additional == 25 ? 2 : (additional == 26 ? 4 : 8);
+            if (size - position < bytes) {
+                return fail("CBOR: truncated argument");
+            }
+            value = 0;
+            for (u32 index = 0; index < bytes; ++index) {
+                value = (value << 8) | data[position + index];
+            }
+            position += bytes;
+            return true;
+        }
+        return fail("CBOR: indefinite or reserved length is not supported");
+    }
+
+    bool read_header(u8& major, u64& value)
+    {
+        u8 initial = 0;
+        if (!read_byte(initial)) {
+            return false;
+        }
+        major = static_cast<u8>(initial >> 5);
+        const u8 additional = static_cast<u8>(initial & 0x1F);
+        if (major == 7) {
+            if (additional == 24) {
+                u8 byte = 0;
+                if (!read_byte(byte)) {
+                    return false;
+                }
+                value = byte;
+                return true;
+            }
+            if (additional == 25) {
+                if (size - position < 2) {
+                    return fail("CBOR: truncated simple value");
+                }
+                position += 2;
+                value = additional;
+                return true;
+            }
+            if (additional == 26) {
+                if (size - position < 4) {
+                    return fail("CBOR: truncated float");
+                }
+                position += 4;
+                value = additional;
+                return true;
+            }
+            if (additional == 27) {
+                if (size - position < 8) {
+                    return fail("CBOR: truncated double");
+                }
+                position += 8;
+                value = additional;
+                return true;
+            }
+            if (additional == 31) {
+                return fail("CBOR: break code is not supported");
+            }
+            value = additional;
+            return true;
+        }
+        return read_argument(additional, value);
+    }
+
+    bool skip()
+    {
+        if (depth >= 32) {
+            return fail("CBOR: nesting limit exceeded");
+        }
+        ++depth;
+        u8 major = 0;
+        u64 value = 0;
+        bool ok = read_header(major, value);
+        if (ok) {
+            if (major == 2 || major == 3) {
+                if (value > size - position) {
+                    ok = fail("CBOR: string runs past the input");
+                } else {
+                    position += static_cast<usize>(value);
+                }
+            } else if (major == 4) {
+                if (value > 4096) {
+                    ok = fail("CBOR: array is too large");
+                }
+                for (u64 index = 0; index < value && ok; ++index) {
+                    ok = skip();
+                }
+            } else if (major == 5) {
+                if (value > 4096) {
+                    ok = fail("CBOR: map is too large");
+                }
+                for (u64 index = 0; index < value && ok; ++index) {
+                    ok = skip();
+                    if (ok) {
+                        ok = skip();
+                    }
+                }
+            } else if (major == 6) {
+                ok = skip();
+            } else if (major > 7) {
+                ok = fail("CBOR: invalid major type");
+            }
+        }
+        --depth;
+        return ok;
+    }
+
+    bool read_uint(u64& value)
+    {
+        u8 major = 0;
+        if (!read_header(major, value)) {
+            return false;
+        }
+        if (major != 0) {
+            return fail("CBOR: expected an unsigned integer");
+        }
+        return true;
+    }
+
+    bool read_text(const u8*& text, u64& length)
+    {
+        u8 major = 0;
+        if (!read_header(major, length)) {
+            return false;
+        }
+        if (major != 3) {
+            return fail("CBOR: expected a text string");
+        }
+        if (length > size - position) {
+            return fail("CBOR: text string runs past the input");
+        }
+        text = data + position;
+        position += static_cast<usize>(length);
+        return true;
+    }
+
+    bool read_array(u64& count)
+    {
+        u8 major = 0;
+        if (!read_header(major, count)) {
+            return false;
+        }
+        if (major != 4) {
+            return fail("CBOR: expected an array");
+        }
+        return true;
+    }
+
+    bool read_map(u64& count)
+    {
+        u8 major = 0;
+        if (!read_header(major, count)) {
+            return false;
+        }
+        if (major != 5) {
+            return fail("CBOR: expected a map");
+        }
+        return true;
+    }
+};
+
+bool key_equals(const u8* text, u64 length, const char* expected)
+{
+    usize index = 0;
+    while (expected[index] != '\0') {
+        if (index >= length || text[index] != static_cast<u8>(expected[index])) {
+            return false;
+        }
+        ++index;
+    }
+    return index == length;
+}
+
+// ---------------------------------------------------------------------------
+// MXA container
+// ---------------------------------------------------------------------------
+
+struct MxaBlock {
+    u64 offset;
+    u32 payload_length;
+};
+
+struct MxaMember {
+    char path[64];
+    u64 size;
+    u32 block_start;
+    u32 block_count;
+};
+
+struct MxaArchive {
+    const u8* data;
+    usize size;
+    u64 meta_offset;
+    u64 meta_length;
+    u64 index_offset;
+    u64 index_length;
+    MxaMember members[MAX_MEMBERS];
+    u32 member_count;
+    MxaBlock blocks[MAX_BLOCKS];
+    u32 block_count;
+    u32 block_ids[MAX_BLOCK_IDS];
+    u32 block_id_count;
+};
+
+bool parse_header(MxaArchive& archive, const u8* data, usize size)
+{
+    CborReader reader{data, size, 0, 0};
+    u64 count = 0;
+    if (!reader.read_map(count)) {
+        return false;
+    }
+    bool have_meta = false;
+    bool have_index = false;
+    for (u64 index = 0; index < count; ++index) {
+        const u8* key = nullptr;
+        u64 key_length = 0;
+        if (!reader.read_text(key, key_length)) {
+            return false;
+        }
+        if (key_equals(key, key_length, "meta_offset")) {
+            if (!reader.read_uint(archive.meta_offset)) {
+                return false;
+            }
+            have_meta = true;
+        } else if (key_equals(key, key_length, "meta_length")) {
+            if (!reader.read_uint(archive.meta_length)) {
+                return false;
+            }
+        } else if (key_equals(key, key_length, "index_offset")) {
+            if (!reader.read_uint(archive.index_offset)) {
+                return false;
+            }
+            have_index = true;
+        } else if (key_equals(key, key_length, "index_length")) {
+            if (!reader.read_uint(archive.index_length)) {
+                return false;
+            }
+        } else if (key_equals(key, key_length, "comp_algo")) {
+            const u8* value = nullptr;
+            u64 length = 0;
+            if (!reader.read_text(value, length)) {
+                return false;
+            }
+            if (!key_equals(value, length, "raw") &&
+                !key_equals(value, length, "none")) {
+                return fail("MXA: compressed members are not supported");
+            }
+        } else {
+            if (!reader.skip()) {
+                return false;
+            }
+        }
+    }
+    if (!have_meta || !have_index) {
+        return fail("MXA: header is missing metadata or index offsets");
+    }
+    if (archive.meta_offset > archive.size ||
+        archive.meta_length > archive.size - archive.meta_offset) {
+        return fail("MXA: metadata range is out of bounds");
+    }
+    if (archive.index_offset > archive.size ||
+        archive.index_length > archive.size - archive.index_offset) {
+        return fail("MXA: index range is out of bounds");
+    }
+    return true;
+}
+
+bool parse_metadata(MxaArchive& archive, const u8* data, usize size)
+{
+    CborReader reader{data, size, 0, 0};
+    u64 map_count = 0;
+    if (!reader.read_map(map_count)) {
+        return false;
+    }
+    for (u64 index = 0; index < map_count; ++index) {
+        const u8* key = nullptr;
+        u64 key_length = 0;
+        if (!reader.read_text(key, key_length)) {
+            return false;
+        }
+        if (!key_equals(key, key_length, "files")) {
+            if (!reader.skip()) {
+                return false;
+            }
+            continue;
+        }
+        u64 file_count = 0;
+        if (!reader.read_array(file_count)) {
+            return false;
+        }
+        if (file_count > MAX_MEMBERS) {
+            return fail("MXA: too many members");
+        }
+        for (u64 file = 0; file < file_count; ++file) {
+            MxaMember& member = archive.members[archive.member_count];
+            member.path[0] = '\0';
+            member.size = 0;
+            member.block_start = archive.block_id_count;
+            member.block_count = 0;
+            u64 fields = 0;
+            if (!reader.read_map(fields)) {
+                return false;
+            }
+            for (u64 field = 0; field < fields; ++field) {
+                const u8* field_key = nullptr;
+                u64 field_length = 0;
+                if (!reader.read_text(field_key, field_length)) {
+                    return false;
+                }
+                if (key_equals(field_key, field_length, "path")) {
+                    const u8* path = nullptr;
+                    u64 path_length = 0;
+                    if (!reader.read_text(path, path_length)) {
+                        return false;
+                    }
+                    if (path_length >= sizeof(member.path)) {
+                        return fail("MXA: member path is too long");
+                    }
+                    memcpy(member.path, path, static_cast<usize>(path_length));
+                    member.path[path_length] = '\0';
+                } else if (key_equals(field_key, field_length, "size")) {
+                    if (!reader.read_uint(member.size)) {
+                        return false;
+                    }
+                } else if (key_equals(field_key, field_length, "blocks")) {
+                    u64 block_count = 0;
+                    if (!reader.read_array(block_count)) {
+                        return false;
+                    }
+                    if (block_count > MAX_BLOCK_IDS - archive.block_id_count) {
+                        return fail("MXA: too many block references");
+                    }
+                    member.block_start = archive.block_id_count;
+                    for (u64 block = 0; block < block_count; ++block) {
+                        u64 id = 0;
+                        if (!reader.read_uint(id) || id > 0xFFFFFFFFULL) {
+                            return false;
+                        }
+                        archive.block_ids[archive.block_id_count++] =
+                            static_cast<u32>(id);
+                        ++member.block_count;
+                    }
+                } else {
+                    if (!reader.skip()) {
+                        return false;
+                    }
+                }
+            }
+            if (member.path[0] == '\0') {
+                return fail("MXA: member is missing a path");
+            }
+            ++archive.member_count;
+        }
+    }
+    return true;
+}
+
+bool parse_index(MxaArchive& archive, const u8* data, usize size)
+{
+    CborReader reader{data, size, 0, 0};
+    u64 map_count = 0;
+    if (!reader.read_map(map_count)) {
+        return false;
+    }
+    for (u64 index = 0; index < map_count; ++index) {
+        const u8* key = nullptr;
+        u64 key_length = 0;
+        if (!reader.read_text(key, key_length)) {
+            return false;
+        }
+        if (!key_equals(key, key_length, "blocks")) {
+            if (!reader.skip()) {
+                return false;
+            }
+            continue;
+        }
+        u64 count = 0;
+        if (!reader.read_array(count)) {
+            return false;
+        }
+        if (count > MAX_BLOCKS) {
+            return fail("MXA: too many blocks");
+        }
+        for (u64 block = 0; block < count; ++block) {
+            u64 fields = 0;
+            if (!reader.read_map(fields)) {
+                return false;
+            }
+            u64 id = 0xFFFFFFFFULL;
+            u64 offset = 0;
+            u64 compressed_length = 0;
+            for (u64 field = 0; field < fields; ++field) {
+                const u8* field_key = nullptr;
+                u64 field_length = 0;
+                if (!reader.read_text(field_key, field_length)) {
+                    return false;
+                }
+                if (key_equals(field_key, field_length, "id")) {
+                    if (!reader.read_uint(id)) {
+                        return false;
+                    }
+                } else if (key_equals(field_key, field_length, "offset")) {
+                    if (!reader.read_uint(offset)) {
+                        return false;
+                    }
+                } else if (key_equals(field_key, field_length, "clen")) {
+                    if (!reader.read_uint(compressed_length)) {
+                        return false;
+                    }
+                } else {
+                    if (!reader.skip()) {
+                        return false;
+                    }
+                }
+            }
+            if (id >= MAX_BLOCKS || compressed_length < MXA_BLOCK_HEADER_SIZE) {
+                return fail("MXA: invalid block index entry");
+            }
+            if (offset > archive.size ||
+                compressed_length > archive.size - offset) {
+                return fail("MXA: block range is out of bounds");
+            }
+            const usize block_offset = static_cast<usize>(offset);
+            const u32 payload_length =
+                read_u32(archive.data, block_offset);
+            const u8 algorithm = archive.data[block_offset + 4];
+            if (algorithm != 0) {
+                return fail("MXA: compressed blocks are not supported");
+            }
+            if (static_cast<u64>(payload_length) + MXA_BLOCK_HEADER_SIZE !=
+                compressed_length) {
+                return fail("MXA: block header length disagrees with the index");
+            }
+            archive.blocks[id].offset = offset;
+            archive.blocks[id].payload_length = payload_length;
+            if (id + 1 > archive.block_count) {
+                archive.block_count = static_cast<u32>(id + 1);
+            }
+        }
+    }
+    return true;
+}
+
+bool parse_mxa(MxaArchive& archive, const u8* blob, usize size)
+{
+    memset(&archive, 0, sizeof(archive));
+    archive.data = blob;
+    archive.size = size;
+    if (blob == nullptr || size < MXA_FIXED_HEADER_SIZE) {
+        return fail("MXA: file is too small");
+    }
+    if (memcmp(blob, MXA_MAGIC, 8) != 0) {
+        return fail("MXA: bad magic");
+    }
+    const u16 version = read_u16(blob, 8);
+    const u16 feature_flags = read_u16(blob, 10);
+    const u32 header_offset = read_u32(blob, 12);
+    const u64 header_length = read_u64(blob, 16);
+    const u64 first_block_offset = read_u64(blob, 24);
+    const u64 index_offset_fast = read_u64(blob, 32);
+    if (version != MXA_VERSION) {
+        return fail("MXA: unsupported container version");
+    }
+    if (feature_flags & (MXA_FEATURE_ENCRYPTED | MXA_FEATURE_MULTIVOLUME)) {
+        return fail("MXA: encrypted or multi-volume containers are not supported");
+    }
+    if (header_offset != MXA_FIXED_HEADER_SIZE ||
+        header_length > size - header_offset) {
+        return fail("MXA: invalid header range");
+    }
+    if (first_block_offset > size || index_offset_fast > size) {
+        return fail("MXA: invalid container offsets");
+    }
+    if (!parse_header(archive, blob + header_offset,
+                      static_cast<usize>(header_length))) {
+        return false;
+    }
+    if (archive.index_offset != index_offset_fast ||
+        archive.index_offset + archive.index_length + 64 !=
+            static_cast<u64>(size)) {
+        return fail("MXA: index and footer layout is invalid");
+    }
+    if (!parse_metadata(archive, blob + archive.meta_offset,
+                        static_cast<usize>(archive.meta_length))) {
+        return false;
+    }
+    if (!parse_index(archive, blob + archive.index_offset,
+                     static_cast<usize>(archive.index_length))) {
+        return false;
+    }
+    return true;
+}
+
+const MxaMember* find_member(const MxaArchive& archive, const char* path)
+{
+    for (u32 index = 0; index < archive.member_count; ++index) {
+        if (strcmp(archive.members[index].path, path) == 0) {
+            return &archive.members[index];
+        }
+    }
+    return nullptr;
+}
+
+bool read_member(const MxaArchive& archive, const char* path, u8* destination,
+                 usize capacity, usize& out_size)
+{
+    const MxaMember* member = find_member(archive, path);
+    if (member == nullptr) {
+        return fail("MXA: required member is missing");
+    }
+    if (member->size > capacity) {
+        return fail("MXA: member is larger than its destination");
+    }
+    if (member->size == 0) {
+        out_size = 0;
+        return true;
+    }
+    u64 written = 0;
+    for (u32 index = 0; index < member->block_count && written < member->size;
+         ++index) {
+        const u32 id = archive.block_ids[member->block_start + index];
+        if (id >= archive.block_count) {
+            return fail("MXA: block id is out of bounds");
+        }
+        const MxaBlock& block = archive.blocks[id];
+        const u64 remaining = member->size - written;
+        const u64 copy = block.payload_length < remaining
+                             ? block.payload_length
+                             : remaining;
+        if (block.offset + MXA_BLOCK_HEADER_SIZE + copy > archive.size) {
+            return fail("MXA: block payload is out of bounds");
+        }
+        memcpy(destination + written,
+               archive.data + block.offset + MXA_BLOCK_HEADER_SIZE,
+               static_cast<usize>(copy));
+        written += copy;
+    }
+    if (written != member->size) {
+        return fail("MXA: member blocks are shorter than its declared size");
+    }
+    out_size = static_cast<usize>(member->size);
+    return true;
+}
+
+bool read_member_alloc(const MxaArchive& archive, const char* path, u8*& buffer,
+                       usize& size)
+{
+    const MxaMember* member = find_member(archive, path);
+    if (member == nullptr) {
+        return fail("MXA: required member is missing");
+    }
+    if (member->size > MAX_IMAGE_BYTES) {
+        return fail("MXA: member exceeds the loader limit");
+    }
+    buffer = nullptr;
+    if (member->size != 0) {
+        buffer = static_cast<u8*>(heap::allocate(static_cast<usize>(member->size)));
+        if (buffer == nullptr) {
+            return fail("MXA: out of memory for a member");
+        }
+    }
+    usize read = 0;
+    if (!read_member(archive, path, buffer, static_cast<usize>(member->size),
+                     read)) {
+        if (buffer != nullptr) {
+            heap::deallocate(buffer);
+        }
+        return false;
+    }
+    size = read;
+    return true;
+}
+
+bool image_fail(Image& image, const char* message)
+{
+    release(image);
+    return fail(message);
+}
+
+} // namespace
+
+const char* last_error()
+{
+    return g_error;
+}
+
+void release(Image& image)
+{
+    if (image.manifest != nullptr) {
+        heap::deallocate(image.manifest);
+    }
+    if (image.strings != nullptr) {
+        heap::deallocate(image.strings);
+    }
+    for (u32 index = 0; index < image.segment_count; ++index) {
+        if (image.segments[index].data != nullptr) {
+            heap::deallocate(image.segments[index].data);
+        }
+    }
+    memset(&image, 0, sizeof(image));
+    image.entry_segment = 0xFFFFFFFFU;
+}
+
+bool load(const u8* blob, usize size, Image& image, const char** error)
+{
+    memset(&image, 0, sizeof(image));
+    image.entry_segment = 0xFFFFFFFFU;
+    if (error != nullptr) {
+        *error = nullptr;
+    }
+
+    if (blob == nullptr || size < MXA_FIXED_HEADER_SIZE) {
+        fail("image is empty or truncated");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if (size > MAX_IMAGE_BYTES) {
+        fail("image exceeds the loader limit");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+
+    MxaArchive archive;
+    if (!parse_mxa(archive, blob, size)) {
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+
+    usize read = 0;
+    if (!read_member(archive, "root/magic", image.magic, sizeof(image.magic),
+                     read) ||
+        read != sizeof(image.magic)) {
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+
+    if (memcmp(image.magic, CUEX_MAGIC, 8) != 0) {
+        fail("CuEx: bad magic");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    const u16 magic_version = read_u16(image.magic, 8);
+    const u16 header_size = read_u16(image.magic, 10);
+    const u16 kind = read_u16(image.magic, 12);
+    const u16 flags = read_u16(image.magic, 14);
+    const u32 abi = read_u32(image.magic, 16);
+    const u32 manifest_size = read_u32(image.magic, 20);
+    const u32 string_size = read_u32(image.magic, 24);
+    const u32 entry_segment = read_u32(image.magic, 28);
+    const u64 entry_offset = read_u64(image.magic, 32);
+    const u32 kernel_abi = read_u32(image.magic, 40);
+
+    if (magic_version != CUEX_FORMAT_VERSION || header_size != CUEX_HEADER_SIZE ||
+        kind != CUEX_KIND_EXECUTABLE) {
+        fail("CuEx: unsupported header");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if ((flags & CUEX_FLAG_PIE) != 0) {
+        fail("CuEx: PIE images are not supported by this loader");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if ((flags & static_cast<u16>(~(CUEX_FLAG_SIGNED | CUEX_FLAG_PIE |
+                                   CUEX_FLAG_STRIPPED))) != 0) {
+        fail("CuEx: unknown header flags");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if (abi != 1 || kernel_abi != 0) {
+        fail("CuEx: unsupported ABI");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if (manifest_size > MAX_IMAGE_BYTES || string_size > MAX_IMAGE_BYTES) {
+        fail("CuEx: manifest or string table is too large");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+
+    image.kind = kind;
+    image.flags = flags;
+    image.abi = abi;
+    image.entry_segment = entry_segment;
+    image.entry_offset = entry_offset;
+
+    if (!read_member_alloc(archive, "root/manifest", image.manifest,
+                           image.manifest_size)) {
+        release(image);
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if (image.manifest_size != manifest_size) {
+        return image_fail(image, "CuEx: manifest size disagrees with CuMagic");
+    }
+    if (!read_member_alloc(archive, "root/strings", image.strings,
+                           image.strings_size)) {
+        release(image);
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
+    if (image.strings_size != string_size) {
+        return image_fail(image, "CuEx: string table size disagrees with CuMagic");
+    }
+
+    if (image.manifest_size < CUEX_MANIFEST_HEADER_SIZE) {
+        return image_fail(image, "CuEx: manifest is truncated");
+    }
+    const u8* manifest = image.manifest;
+    if (read_u32(manifest, 0) != CUMF_MAGIC) {
+        return image_fail(image, "CuEx: bad manifest magic");
+    }
+    const u16 manifest_version = read_u16(manifest, 4);
+    const u16 manifest_kind = read_u16(manifest, 6);
+    const u32 manifest_total = read_u32(manifest, 8);
+    const u32 manifest_flags = read_u32(manifest, 12);
+    const u32 manifest_string_size = read_u32(manifest, 16);
+    const u32 segment_count = read_u32(manifest, 20);
+    const u32 segment_table = read_u32(manifest, 24);
+    const u32 symbol_count = read_u32(manifest, 28);
+    const u32 symbol_table = read_u32(manifest, 32);
+    const u32 reloc_count = read_u32(manifest, 36);
+    const u32 reloc_table = read_u32(manifest, 40);
+    const u32 import_count = read_u32(manifest, 44);
+    const u32 export_count = read_u32(manifest, 52);
+    const u32 dep_count = read_u32(manifest, 60);
+    const u32 cap_count = read_u32(manifest, 68);
+    const u32 manifest_abi = read_u32(manifest, 88);
+
+    if (manifest_version != CUEX_FORMAT_VERSION ||
+        manifest_kind != CUEX_KIND_EXECUTABLE || manifest_total != manifest_size ||
+        manifest_flags != 0 || manifest_string_size != string_size ||
+        manifest_abi != 1) {
+        return image_fail(image, "CuEx: malformed manifest header");
+    }
+    if (segment_count == 0 || segment_count > MAX_SEGMENTS) {
+        return image_fail(image, "CuEx: invalid segment count");
+    }
+    if (import_count != 0 || export_count != 0 || dep_count != 0 ||
+        cap_count != 0) {
+        return image_fail(image, "CuEx: imports, exports, dependencies, or "
+                                 "capabilities are not supported");
+    }
+    if (reloc_count != 0) {
+        return image_fail(image, "CuEx: relocations are not supported yet");
+    }
+    if (segment_table > manifest_size ||
+        segment_count >
+            (manifest_size - segment_table) / CUEX_SEGMENT_RECORD_SIZE) {
+        return image_fail(image, "CuEx: segment table is out of bounds");
+    }
+    if (symbol_count != 0 &&
+        (symbol_table > manifest_size ||
+         symbol_count >
+             (manifest_size - symbol_table) / CUEX_SYMBOL_RECORD_SIZE)) {
+        return image_fail(image, "CuEx: symbol table is out of bounds");
+    }
+    (void)reloc_table;
+
+    image.segment_count = segment_count;
+    image.symbol_count = symbol_count;
+    image.reloc_count = 0;
+
+    for (u32 index = 0; index < segment_count; ++index) {
+        const usize offset =
+            static_cast<usize>(segment_table) +
+            static_cast<usize>(index) * CUEX_SEGMENT_RECORD_SIZE;
+        const u32 name_offset = read_u32(manifest, offset);
+        const u32 segment_flags = read_u32(manifest, offset + 4);
+        const u64 vaddr = read_u64(manifest, offset + 8);
+        const u64 file_size = read_u64(manifest, offset + 16);
+        const u64 mem_size = read_u64(manifest, offset + 24);
+        const u32 align = read_u32(manifest, offset + 32);
+        const u32 reserved = read_u32(manifest, offset + 36);
+
+        if (reserved != 0 ||
+            (segment_flags & ~(SEGMENT_READ | SEGMENT_WRITE | SEGMENT_EXEC |
+                               SEGMENT_BSS)) != 0) {
+            return image_fail(image, "CuEx: invalid segment flags");
+        }
+        if ((segment_flags & SEGMENT_WRITE) &&
+            (segment_flags & SEGMENT_EXEC)) {
+            return image_fail(image, "CuEx: W+X segment is not allowed");
+        }
+        if ((segment_flags & SEGMENT_READ) == 0) {
+            return image_fail(image, "CuEx: segment is not readable");
+        }
+        if (!is_power_of_two(align) || align < 16 ||
+            (vaddr % align) != 0) {
+            return image_fail(image, "CuEx: invalid segment alignment");
+        }
+        if (file_size > mem_size || file_size > MAX_IMAGE_BYTES) {
+            return image_fail(image, "CuEx: invalid segment size");
+        }
+        const char* name = string_at(image.strings, image.strings_size,
+                                     name_offset);
+        if (name == nullptr) {
+            return image_fail(image, "CuEx: segment name is out of bounds");
+        }
+
+        Segment& segment = image.segments[index];
+        segment.flags = segment_flags;
+        segment.vaddr = vaddr;
+        segment.file_size = file_size;
+        segment.mem_size = mem_size;
+        segment.align = align;
+        segment.data = nullptr;
+
+        if (file_size != 0) {
+            const MxaMember* member = find_member(archive, name);
+            if (member == nullptr) {
+                return image_fail(image, "CuEx: segment member is missing");
+            }
+            if (member->size != file_size) {
+                return image_fail(image, "CuEx: segment member size mismatch");
+            }
+            segment.data = static_cast<u8*>(
+                heap::allocate(static_cast<usize>(file_size)));
+            if (segment.data == nullptr) {
+                return image_fail(image, "CuEx: out of memory for a segment");
+            }
+            usize copied = 0;
+            if (!read_member(archive, name, segment.data,
+                             static_cast<usize>(file_size), copied) ||
+                copied != file_size) {
+                return image_fail(image, "CuEx: cannot read a segment member");
+            }
+        }
+    }
+
+    if (entry_segment >= segment_count) {
+        return image_fail(image, "CuEx: entry segment is out of bounds");
+    }
+    const Segment& entry = image.segments[entry_segment];
+    if ((entry.flags & SEGMENT_EXEC) == 0 ||
+        entry_offset >= entry.mem_size) {
+        return image_fail(image, "CuEx: entry point is not executable");
+    }
+    image.entry_address = entry.vaddr + entry_offset;
+    return true;
+}
+
+} // namespace cuformat
+} // namespace cu

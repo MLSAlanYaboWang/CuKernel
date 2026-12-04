@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mxa"
+version = "0.1.0"
+description = "Python reference implementation of the MXA (Modern eXchange Archive) format v1.0"
+readme = "README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving",
+]
+
+[project.optional-dependencies]
+# zstd is in the 3.14 standard library; on older interpreters use this.
+zstd = ["zstandard>=0.22"]
+
+[project.scripts]
+mxa = "mxa.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mxa*"]

@@ -1,0 +1,1063 @@
+# CuKernel
+
+CuKernel is an original 64-bit kernel bring-up project with two architectural
+targets. The AMD64 target is the main line: **stage 1** covers firmware
+handoff, the transition to long mode, the core CPU descriptor tables,
+interrupt delivery, basic devices, and a small physical frame allocator;
+**stage 2** adds a kernel-owned page-table API, a page-backed kernel heap, a
+block layer, and a FAT32/VFAT filesystem. The AArch64 target is a bring-up
+port that boots under QEMU `virt`, parses the device tree, runs from a
+48-bit identity map, installs exception vectors, and reuses the shared heap,
+page-table, FAT32, file, and shell modules over a virtio-mmio block device.
+
+The AMD64 kernel is written for `x86_64-unknown-none-elf`. It has no host C
+library, no C++ runtime, no external kernel sources, and no third-party
+bootloader. Both BIOS and UEFI boot paths are supported, and the build emits
+bootable ISO images for each. The AArch64 kernel is written for
+`aarch64-unknown-none-elf`. The build emits a Linux-style Image that QEMU
+boots with the device tree pointer in `x0`, plus an ELF for symbols and maps.
+
+## Current status
+
+Verified in QEMU 6.2.0 with a 256 MiB PC using SeaBIOS and EDK2:
+
+- 512-byte stage 1 loaded by the firmware at `0x7C00`
+- stage 2 loaded from LBA 1 through BIOS `INT 13h` (extended or
+  geometry-queried CHS reads)
+- A20 enabled and tested
+- E820 firmware memory map collected
+- PAE, `EFER.LME`, paging, and long mode enabled
+- BIOS path: VBE controller query, 32-bit packed/direct-colour mode selection
+  (1024x768, 800x600, or 640x480), linear framebuffer published in
+  `BootInfo`, and a 2 MiB-page identity mapping for the framebuffer
+- BIOS path: first 1 GiB identity-mapped with 2 MiB pages; UEFI path: 512 GiB
+  identity-mapped with 1 GiB leaves
+- kernel mapped at `0xFFFFFFFF80100000` with a higher-half alias
+- GDT with 64-bit code/data, user selectors, and a 64-bit TSS
+- dedicated double-fault IST stack
+- 256-entry IDT with 32 exception and 16 IRQ gates installed
+- 8259 PIC remapped to vectors `0x20`–`0x2F`
+- PIT at 100 Hz and a scancode-set-1 keyboard driver
+- PS/2 mouse on IRQ12 plus UHCI and xHCI USB HID boot mice (USB 1.1 and USB
+  3.0 ports), with a three-byte packet decoder, signed-delta handling, and
+  screen clamping
+- linear framebuffer text console on both firmware paths (VBE on BIOS, GOP on
+  UEFI) with a VGA text fallback, plus COM1 serial mirroring
+- `Gui` desktop: gradient background, draggable windows, close buttons,
+  taskbar restore, and a software mouse pointer; Esc returns to the shell
+- formatted panic path with an interrupt-frame register dump
+- E820-driven 4 KiB physical frame bitmap allocator for the mapped 1 GiB
+- kernel-owned PML4 installed in `CR3` after the allocator starts
+- 4 KiB and 2 MiB mapping API with huge-page splitting, unmapping, TLB
+  invalidation, and page-table frame reclamation
+- boot-time page-table self-test covering translation, splitting, access, and
+  teardown
+- lazily grown 64 MiB virtual kernel heap with 16-byte alignment, first-fit
+  splitting, adjacent-block coalescing, and a boot-time self-test
+- UEFI PE/COFF loader that converts `GetMemoryMap` into the same `cu::BootInfo`
+  ABI, queries GOP for framebuffer details, calls `ExitBootServices`, and
+  enters the kernel unchanged
+- bootable BIOS and UEFI ISO images built directly by `build.py` using El
+  Torito floppy emulation and an EFI System Partition entry
+- ATA PIO and AHCI block layer with boot-disk and ESP detection
+- FAT32 formatter and driver with VFAT long names and multi-volume mounts
+  (`/disk1`, `/disk2`, … in non-boot probe order)
+- FAT32 file writes with cluster-chain growth, truncate/extend, directory-entry
+  updates, both FAT copies, and FSInfo free-space accounting
+- kernel `File` object supporting read, write, seek, and truncate, plus
+  `format`, `disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
+  `mkdir`, `rmdir`, `mkfile`, `rmfile`, `write`, `append`, `cat`, and
+  `disktest` shell commands
+- hard-disk read/write self-test that writes 8 KiB, unmounts and remounts,
+  verifies every byte, truncates, extends, and re-verifies across remounts
+- interactive serial/display shell (`help`, `info`, `mem`, `vm`, `heap`,
+  `format`, `disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
+  `mkdir`, `rmdir`, `mkfile`, `rmfile`, `write`, `append`, `cat`, `run`,
+  `sector`, `disktest`, `ticks`, `clear`, `reboot`, `halt`, plus the `Gui`
+  desktop)
+- warm kernel reload (`ReloadKernel [path]`) on both targets: the new image
+  restarts the kernel in place and automatically refreshes the boot record
+  and firmware memory map (AMD64 copies both to stable low pages; AArch64
+  reparses the device tree) before reinitializing every subsystem
+- CuEx user-mode execution path: kernel-side MXA/CuEx reader, a per-process
+  user PML4 with 4 KiB mappings, ring-3 entry through `IRETQ`, and `int 0x80`
+  `exit`/`write` syscalls; `run /disk1/app.cuex` loads and executes the image
+
+### AArch64 bring-up status
+
+Verified in QEMU 11.1.0 with `-machine virt,gic-version=2 -cpu cortex-a57`:
+
+- Linux-style Image loaded at `0x40080000`; QEMU jumps to the kernel text at
+  `0x40100000` and supplies the device tree in `x0`
+- flattened device tree parsed into the same `cu::BootInfo` memory map ABI
+- 4 KiB granule, 48-bit VA, four-level tables; 4 GiB identity map with the
+  0..1 GiB peripheral window marked as device memory
+- TTBR0 identity map plus TTBR1 top-half window, with kernel-owned tables
+  installed after the frame allocator starts
+- PL011 console and polled serial input; ANSI color escape sequences
+- exception vector table with register save/restore, GICv2, and the EL1
+  generic timer
+- shared bitmap frame allocator, kernel heap, and page-table self-test
+- virtio-mmio block driver (legacy and modern transports) feeding the shared
+  FAT32/VFAT, `File`, and shell modules
+- PSCI system reset
+
+The AArch64 target does not yet provide a framebuffer, PS/2 input, UEFI
+loading, ACPI, SMP, or user mode. It executes from the identity map; the
+higher-half constant is published in `BootInfo` and used for the heap window.
+
+### Scope boundaries
+
+Stage 2 currently covers the page-table API, the kernel heap, both firmware
+boot paths, block storage, a FAT32/VFAT filesystem, and a minimal CuEx
+user-mode path. The loader rejects PIE images, relocations, imports, and
+dependencies; it maps non-PIE segments at 1 TiB, places the user stack at
+2 TiB, and supports only the `write` and `exit` `int 0x80` syscalls. NX is
+disabled because the kernel's inherited page tables have not been audited for
+bit 63, so writable user pages are still executable; the loader does not create
+a W+X segment. There is no scheduler, threading, APIC/SMP, general syscall
+layer, or user page-fault mapper. The build produces a raw BIOS disk image, a
+BIOS El Torito ISO, a UEFI PE/COFF application with its FAT ESP, a UEFI El
+Torito ISO, and a 64 MiB data disk image at `build/data.img` for the
+filesystem. The AArch64 build produces a Linux-style Image and an ELF with
+symbols.
+
+## Build
+
+### Toolchain used for the verified build
+
+| Tool | Version | Location |
+| --- | --- | --- |
+| Clang/Clang++ | 21.1.8 | `F:\LLVM\bin` (also discoverable through `CXX`) |
+| LLD (ELF) | 21.1.8 | `F:\LLVM\bin` (also `LD`) |
+| lld-link (PE/COFF) | 21.1.8 | `F:\LLVM\bin` (also `LLD_LINK`) |
+| llvm-objcopy | 21.1.8 | `F:\LLVM\bin` (also `OBJCOPY`) |
+| NASM | 3.02 | `DevTools\NASM\nasm.exe` |
+| QEMU x86_64 | 6.2.0 | `DevTools\QEMU\qemu-system-x86_64.exe` |
+| QEMU AArch64 | 11.1.0 | `DevTools\QEMU\qemu-aarch64` (also `QEMU_AARCH64`) |
+| EDK2 firmware | QEMU 6.2 bundle | `DevTools\QEMU\share\edk2-*.fd` |
+| Python | 3.14 | `python` on `PATH` |
+
+`build.py` discovers these paths directly and supports environment overrides:
+`CXX`, `LD`, `LLD_LINK`, `OBJCOPY`, `NASM`, `QEMU`, `QEMU_AARCH64`,
+`OVMF_CODE`, and `OVMF_VARS`. See `DevTools/README.md`.
+
+### Commands
+
+```sh
+python build.py                 # build both firmware paths, ISOs, and data disk
+python build.py --run           # build, then boot the raw BIOS image
+python build.py --uefi          # build, then boot the UEFI ESP under EDK2
+python build.py --test          # BIOS raw, BIOS ISO, and AHCI storage tests
+python build.py --test-ahci     # AHCI storage test only
+python build.py --test-uefi     # UEFI ESP and ISO tests
+python build.py --test-reload   # BIOS raw in-place kernel reload test
+python build.py --test --test-uefi  # all five boot/storage paths
+python build.py --arch aarch64        # build the AArch64 Image and ELF
+python build.py --arch aarch64 --run  # build, then boot AArch64 under QEMU virt
+python build.py --arch aarch64 --test # build, then run the AArch64 smoke test
+```
+
+The BIOS QEMU commands add `-usb -device usb-mouse,id=usbmouse`; the kernel
+enumerates it through UHCI in addition to the emulated PS/2 mouse. Remove
+those two options to test the PS/2-only path. To exercise xHCI/USB 3.0
+instead, boot a `q35` machine with
+`-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,id=usbmouse`.
+
+```sh
+python build.py --arch aarch64 --test-reload  # AArch64 reload test
+python build.py --clean         # remove build products
+```
+
+On Windows, `run-aarch64.bat [DATA]` launches the AArch64 QEMU image without
+needing to type the QEMU command. It builds the image if it is missing,
+creates a blank `build/data.img` if needed, and accepts an optional raw image
+or VMDK as the data disk.
+
+With `mingw32-make`:
+
+```sh
+mingw32-make
+mingw32-make run
+mingw32-make uefi
+mingw32-make test
+mingw32-make test-ahci
+mingw32-make test-uefi
+mingw32-make test-reload
+mingw32-make aarch64
+mingw32-make run-aarch64
+mingw32-make test-aarch64
+mingw32-make test-reload-aarch64
+mingw32-make clean
+```
+
+### Output
+
+```text
+binary/BIOS/CuKernel.img         bootable raw BIOS disk image (1.44 MiB)
+binary/BIOS/CuKernel.elf         ELF64 with symbols
+binary/BIOS/CuKernel.map         linker map
+binary/UEFI/BOOTX64.EFI          UEFI PE/COFF application
+binary/UEFI/CuKernel-esp.img     FAT16 EFI System Partition
+build/data.img                   64 MiB data disk for /disk1
+binary/ISO/BIOS/CuKernel.iso     BIOS El Torito ISO
+binary/ISO/UEFI/CuKernel.iso     UEFI El Torito ISO
+binary/AArch64/CuKernel.img      AArch64 Linux-style Image for QEMU -kernel
+binary/AArch64/CuKernel.elf      AArch64 ELF with symbols
+binary/AArch64/CuKernel.map      AArch64 linker map
+```
+
+Boot the raw image manually with:
+
+```sh
+DevTools/QEMU/qemu-system-x86_64.exe \
+  -machine pc -m 256M \
+  -drive file=binary/BIOS/CuKernel.img,format=raw,if=ide \
+  -drive file=build/data.img,format=raw,if=ide,index=1 \
+  -usb -device usb-mouse,id=usbmouse \
+  -serial stdio
+```
+
+Boot the BIOS ISO:
+
+```sh
+DevTools/QEMU/qemu-system-x86_64.exe \
+  -machine pc -m 256M \
+  -cdrom binary/ISO/BIOS/CuKernel.iso -boot order=d \
+  -drive file=build/data.img,format=raw,if=ide,index=1 \
+  -usb -device usb-mouse,id=usbmouse \
+  -serial stdio
+```
+
+Boot the UEFI ISO under the bundled EDK2 firmware:
+
+```sh
+DevTools/QEMU/qemu-system-x86_64.exe \
+  -machine pc -m 256M \
+  -drive if=pflash,format=raw,readonly=on,file=DevTools/QEMU/share/edk2-x86_64-code.fd \
+  -drive if=pflash,format=raw,file=build/uefi/vars.fd \
+  -cdrom binary/ISO/UEFI/CuKernel.iso -boot order=d \
+  -drive file=build/data.img,format=raw,if=ide,index=1 \
+  -serial stdio
+```
+
+Boot the AArch64 Image under QEMU virt:
+
+```sh
+DevTools/QEMU/qemu-aarch64/qemu-system-aarch64.exe \
+  -machine virt,gic-version=2 -cpu cortex-a57 -m 256M \
+  -kernel binary/AArch64/CuKernel.img \
+  -drive if=none,id=data0,file=build/data.img,format=raw \
+  -device virtio-blk-device,drive=data0 \
+  -serial stdio -display none
+```
+
+On Windows, `run-aarch64.bat` wraps this command. It builds
+`binary/AArch64/CuKernel.img` if it is missing, creates a blank
+`build/data.img` if needed, and accepts an optional data image or VMDK:
+
+```bat
+run-aarch64.bat
+run-aarch64.bat build\data.vmdk
+```
+
+The AArch64 port has no framebuffer, so its output stays on the serial
+console.
+
+`build/data.img` starts blank. At the shell, run `format diskN` to create and
+mount the Nth non-boot disk at `/diskN`; every non-boot disk with a valid
+FAT32 volume is mounted automatically at boot (`/disk1`, `/disk2`, … in probe
+order). Create/populate a disk on the host with `DevTools/fat32_put.py
+--format` before booting. For VMware, wrap each raw image with
+`DevTools/make_vmdk.py` and attach the resulting `.vmdk`; the first attached
+data disk is `/disk1`, the second `/disk2`, and so on.
+
+`build/uefi/vars.fd` is a writable copy of `edk2-i386-vars.fd`; `build.py`
+creates it for the UEFI test targets.
+
+### Release channels
+
+Each release carries a channel letter:
+
+| Letter | Name | Purpose |
+| --- | --- | --- |
+| A | alpha | internal testing |
+| B | beta | public testing; uses Git. Not active while the project is alpha. |
+| R | blister copper | release candidate |
+| C | copper | official release |
+| W | waxed copper | long-term support |
+| Z | bronze | archival |
+
+The current tree is **0.2.0A** (alpha, internal testing).
+
+## Boot chain
+
+### Disk contract
+
+| LBA | Contents |
+| --- | --- |
+| 0 | 512-byte stage 1 with `0x55AA` signature |
+| 1–64 | stage 2, padded to a fixed 32 KiB slot |
+| 65+ | flat kernel image, padded to 512-byte sectors |
+
+### Stage 1 (`source/boot/BIOS/stage1.asm`)
+
+Uses BIOS `INT 13h` extended reads for hard disks (and for the raw image
+path). When the boot drive is a floppy (`DL < 0x80`), as with El Torito floppy
+emulation, it falls back to CHS reads using 1.44 MiB geometry. It loads the
+fixed stage-2 slot into `0x0000:0x8000`, preserves the BIOS boot drive, and
+jumps there.
+
+### Stage 2 (`source/boot/BIOS/stage2.asm`)
+
+1. Initializes COM1 for early diagnostics.
+2. Enables and verifies A20.
+3. Collects up to 120 E820 entries into `0x6100`.
+4. Publishes a `cu::BootInfo` record at `0x6000`.
+5. Reads the kernel image from LBA 65 into a low-memory staging buffer.
+6. Queries VBE, selects a 32-bit 1024x768/800x600/640x480 linear mode, calls
+   `4F02h` with the linear-framebuffer bit, and publishes the geometry and
+   pixel layout in `BootInfo`. A missing or unsupported controller is
+   non-fatal and leaves the VGA text fallback.
+7. Builds PML4/PDPT/PD tables with 2 MiB pages:
+   - identity map `0x0000000000000000`–`0x0000000040000000`
+   - higher-half map `0xFFFFFFFF80000000`–`0xFFFFFFFFC0000000`
+   - the VBE framebuffer range, cache-disabled, in its own 1 GiB region
+8. Enables PAE, `EFER.LME`, and paging, then enters 64-bit mode.
+9. Copies the kernel to physical `0x00100000` and jumps to
+   `0xFFFFFFFF80100000` with `RDI = 0x6000`.
+
+Kernel reads are verified: `build.py` passes the first eight bytes of the flat
+image, and stage 2 retries the alternate read path (extended versus CHS) when
+verification fails. CHS reads query the drive geometry with `INT 13h AH=08h`
+instead of assuming 1.44 MiB geometry, and a failure prints
+`kernel image read or verification failed` rather than hanging.
+
+### UEFI loader (`source/boot/UEFI/loader.cpp`)
+
+The UEFI path is a freestanding PE/COFF application built for
+`x86_64-unknown-windows` and linked with `lld-link`. It embeds the flat kernel
+image as read-only data and reproduces the stage-2 contract:
+
+1. Allocates page tables and a BootInfo block below 1 GiB.
+2. Locates the Graphics Output Protocol and records the linear framebuffer
+   address, size, dimensions, stride, and RGBX/BGRX format.
+3. Calls `GetMemoryMap` and `ExitBootServices`.
+4. Translates UEFI descriptors into `cu::MemoryMapEntry` records, splitting
+   firmware ranges and marking loader-owned pages reserved.
+5. Copies the embedded kernel to physical `0x00100000`.
+6. Identity-maps the first 512 GiB with 1 GiB leaves and maps the 1 GiB
+   higher-half window at `0xFFFFFFFF80000000` with 2 MiB leaves.
+7. Enters `0xFFFFFFFF80100000` with `RDI` pointing at BootInfo.
+
+`entry.asm` performs the `CLI`, `CR3` switch, and final jump. The BootInfo block
+and page tables stay below 1 GiB so the kernel's first-1-GiB identity map still
+reaches them after `vmm::initialize()` installs its own PML4. No kernel source
+is UEFI-specific.
+
+The build produces a partitioned FAT16 EFI System Partition for direct disk
+boot and a superfloppy FAT16 image for the El Torito EFI entry. The UEFI ISO
+also carries a standard `/EFI/BOOT/BOOTX64.EFI` tree, so firmware that scans
+the ISO filesystem can find the loader without using the catalog. The BIOS ISO
+uses 1.44 MiB floppy emulation; the stages switch to CHS reads for floppy drive
+numbers and query the firmware geometry, so a different emulated geometry still
+loads the kernel correctly.
+
+### AArch64 boot path (`source/module/AArch64/entry.S`)
+
+QEMU loads the Linux-style Image at `0x40080000`, jumps to the kernel text at
+the header's `text_offset` (`0x40100000`), and passes the flattened device
+tree in `x0`. The entry stub saves that pointer, clears `.bss`, installs a
+32 KiB stack, and calls `aarch64_early_main`.
+
+`aarch64_early_main` (`source/module/AArch64/boot.cpp`) builds a four-level
+table whose level-1 entries map the first 4 GiB: the `0`–`1 GiB` peripheral
+window is device memory and the remaining blocks are normal memory. It
+programs `MAIR_EL1`, `TCR_EL1`, `TTBR0_EL1`, and `SCTLR_EL1`, points
+`VBAR_EL1` at the exception vector table, enables the MMU, parses the device
+tree into `cu::BootInfo`, and returns that record to `kernel_main`.
+
+`vmm::initialize()` then allocates kernel-owned top-level tables from the
+frame allocator, mirrors the identity map with 1 GiB blocks, enables TTBR1 for
+the top-half heap window, and runs the same mapping, splitting, and unloading
+self-test shape as the AMD64 port. The ELF is linked at its physical address,
+so execution continues from the identity map after the tables are replaced.
+
+### Kernel entry (`source/module/AMD64/entry.asm`)
+
+The entry stub installs a 32 KiB stack, zeroes `.bss`, forwards the `BootInfo`
+pointer, and calls `kernel_main`. `source/boot/linker.ld` places the loaded
+image at virtual `0xFFFFFFFF80100000` with LMA `0x00100000`.
+
+### Low-memory map used by the BIOS path
+
+The UEFI loader allocates its own page tables and BootInfo block below 1 GiB
+instead of using these fixed addresses.
+
+| Address | Use |
+| --- | --- |
+| `0x1000` | PML4 |
+| `0x2000` | low PDPT |
+| `0x3000` | shared page directory |
+| `0x4000` | higher-half PDPT |
+| `0x6000` | `cu::BootInfo` |
+| `0x6100` | E820 entries |
+| `0x8000` | stage 2 (resident code must stay below `0xE000`) |
+| `0xE000` | VBE controller information (512 bytes) |
+| `0xE200` | VBE mode information (256 bytes) |
+| `0xF000` | framebuffer page directory |
+| `0x10000` | kernel staging |
+| `0x100000` | kernel physical image |
+
+## Source style
+
+[`STYLE.md`](STYLE.md) defines the `.hpp`, `.cpp`, and `.asm` conventions:
+headers omit parameter names, implementations name every parameter with the
+opening brace on its own line, and assembly indents local labels and their
+instructions by hierarchy.
+
+## Kernel interfaces
+
+Public declarations are under `head/`; implementations are under
+`source/module/`. Architecture-selected headers live in `head/AMD64` and
+`head/AArch64`; the build adds the matching directory to the include path.
+Portable implementations (`lib.cpp`, `memory.cpp`, `heap.cpp`, `fat32.cpp`,
+`file.cpp`, and `shell.cpp`) are shared, while architecture-specific modules
+live in `source/module/AMD64` and `source/module/AArch64`.
+
+AMD64 headers:
+
+- `head/AMD64/types.hpp` — fixed-width types, address constants
+- `head/AMD64/bootinfo.hpp` — loader/kernel ABI and E820 types
+- `head/AMD64/gdt.hpp` — selectors and descriptor-table entry points
+- `head/AMD64/idt.hpp` — IDT API
+- `head/AMD64/interrupts.hpp` — `InterruptFrame`, vector constants, names
+- `head/AMD64/pic.hpp`, `pit.hpp`, `keyboard.hpp`, `mouse.hpp`, `serial.hpp`
+- `head/AMD64/usb.hpp` — USB mouse dispatch and HID report type
+- `head/AMD64/xhci.hpp` — xHCI controller and HID boot-mouse polling
+- `head/AMD64/console.hpp` — framebuffer/VGA console and formatting API
+- `head/AMD64/framebuffer.hpp` — pixel, rectangle, line, and glyph primitives
+- `head/AMD64/gui.hpp` — desktop entry point and availability check
+- `head/AMD64/memory.hpp` — frame allocator and firmware-map access
+- `head/AMD64/vmm.hpp` — kernel page tables and mapping API
+- `head/AMD64/heap.hpp` — kernel heap and statistics
+- `head/AMD64/block.hpp` — IDE/AHCI block devices and sector I/O
+- `head/AMD64/fat32.hpp` — FAT32/VFAT format, mount, path, read, and write
+  operations
+- `head/AMD64/file.hpp` — kernel file handle backed by FAT32
+- `head/AMD64/panic.hpp` — fatal diagnostics
+- `head/AMD64/shell.hpp` — interactive shell
+- `head/version.hpp` — version and build-stage macros, shared by both targets
+
+AArch64 headers mirror the shared interfaces (`types.hpp`, `bootinfo.hpp`,
+`cpu.hpp`, `console.hpp`, `serial.hpp`, `memory.hpp`, `vmm.hpp`, `heap.hpp`,
+`block.hpp`, `fat32.hpp`, `file.hpp`, `shell.hpp`, `gui.hpp`, `panic.hpp`) and
+add `dtb.hpp`, `gic.hpp`, and `exceptions.hpp`. The AArch64 `gui.hpp` is a stub
+that reports the desktop as unavailable. `head/timer.hpp` is the
+architecture-neutral timer API.
+
+The loader ABI is an 80-byte packed version-2 `cu::BootInfo` with the `"CuK1"`
+magic. In addition to the memory map, kernel location, and higher-half base, it
+carries an optional linear framebuffer address, size, width, height, stride,
+and pixel format, supplied by UEFI GOP or the BIOS VBE mode setter. Firmware entries use the standard 24-byte E820 layout. Both
+loaders produce the same record; the UEFI loader converts UEFI descriptors into
+it and marks its own BootInfo and page-table ranges reserved.
+
+## Virtual memory
+
+`source/module/AMD64/vmm.cpp` takes ownership of address translation after
+`memory::initialize()`:
+
+1. Allocates a fresh PML4, PDPTs, and page directories from the frame
+   allocator. The loader's tables at `0x1000`–`0x4FFF` remain reserved but are
+   no longer referenced.
+2. Mirrors the stage-2 layout: 2 MiB pages covering the first 1 GiB in both
+   the identity subtree (`PML4[0]`) and the higher-half subtree (`PML4[511]`,
+   PDPT entry 510). The subtrees are independent, so an operation on one alias
+   never changes the other.
+3. Maps an optional linear framebuffer (BIOS VBE or UEFI GOP) identity-style
+   with caching disabled, loads the new PML4 into `CR3`, and verifies the
+   kernel, identity, higher-half, and framebuffer translations.
+4. Runs a self-test at `0xFFFFFFFFC0000000`: install a 2 MiB mapping, split it
+   by mapping a 4 KiB page inside it, verify both translations and a
+   read/write, unmap, and reclaim the temporary tables. Initialization fails,
+   and `kernel_main` panics, if any step does not hold.
+
+`head/AMD64/vmm.hpp` exposes `map_page`, `map_huge_page`, `map_range`,
+`unmap_page`, `unmap_range`, `translate`, `is_mapped`, `pml4_frame`, and
+`table_frames`.
+
+The caller chooses the virtual region; there is no virtual address allocator
+yet. `map_page` splits a covering 2 MiB or 1 GiB entry and replaces an existing
+4 KiB leaf. `unmap_page` splits a huge entry when needed and returns empty page
+tables to the frame allocator. The PML4 and PDPTs are retained. Translations
+are invalidated with `INVLPG`, or with a `CR3` reload when a huge entry was
+split.
+
+The API is not synchronized: initialization runs with interrupts disabled and
+the shell is single-threaded. Page-table frames are accessed through the
+identity map. SMP locking and a dedicated direct physical map are later-stage
+work.
+
+### AArch64 translation tables
+
+`source/module/AArch64/vmm.cpp` implements the same mapping API over AArch64
+stage-1 tables with a 4 KiB granule and 48-bit virtual addresses. TTBR0 holds
+the identity map and TTBR1 holds the top-half window used by the heap. The
+implementation allocates intermediate tables from the frame allocator, splits
+1 GiB and 2 MiB blocks on demand, returns empty tables when a page is
+unmapped, and invalidates translations with `TLBI VAE1IS`.
+
+The self-test maps and frees a 4 KiB page at 4 GiB, maps a 2 MiB block at
+5 GiB, splits it by mapping a page inside it, and unmaps the whole range. A
+failure is fatal during boot.
+
+## Kernel heap
+
+`source/module/heap.cpp` provides the kernel heap. It reserves a 64 MiB
+virtual window at `0xFFFFFFFFC0400000`, maps 64 KiB growth chunks from the
+frame allocator on demand, and serves allocations from an address-ordered free
+list using first-fit splitting and adjacent-block coalescing. Allocations are
+16-byte aligned, zero-sized requests return `nullptr`, and newly mapped pages
+are zeroed before use.
+
+`heap::initialize()` runs a self-test covering alignment, growth forced by a
+256 KiB allocation, content preservation across growth, and full coalescing
+after free. A failure panics during boot. `heap::statistics()` reports mapped,
+used, free, largest-free, and block counts; the shell `heap` command prints
+them.
+
+Each heap operation disables interrupts and restores the caller's flags. The
+heap is single-CPU; locking for SMP is later-stage work.
+
+## Console
+
+The console keeps a cell buffer in kernel memory sized from the active
+backend and renders each cell either to the legacy VGA text buffer at
+`0xB8000` or to the linear framebuffer described by BootInfo. On BIOS, stage 2
+queries VBE (`INT 10h` `4F00h`/`4F01h`/`4F02h`), selects the first supported
+32-bit packed or direct-colour mode at 1024x768, 800x600, or 640x480, and
+records the physical base, size, stride, and mask layout in `BootInfo`. UEFI
+keeps using the Graphics Output Protocol. If no linear framebuffer is
+available, the console falls back to the fixed 80x25 VGA text backend and
+mirrors everything to COM1.
+
+The framebuffer backend derives `columns()` and `rows()` from the dimensions
+using the 10x16 glyph cell size (for example 80x37 at 800x600 and 102x48 at
+1024x768) and clears the full framebuffer, so the shell TUI fills the screen
+instead of leaving unused margins. Rendering uses an embedded 10x16 monospaced
+bitmap font rasterized from Consolas Bold at 13 px, a software cursor, and
+full redraws when scrolling. RGBX and BGRX pixels are supported; bitmask and
+blt-only GOP modes fall back to serial output.
+
+Stage 2 identity-maps the VBE framebuffer with 2 MiB pages and caching
+disabled, and re-applies that mapping after it rebuilds the page tables for
+long mode. `vmm::initialize()` then adds 4 KiB cache-disabled mappings in the
+kernel-owned PML4 before switching `CR3`, so the console starts writing during
+early boot and keeps working after the page tables are replaced. The AArch64
+port uses a PL011 serial console with ANSI color escapes and no framebuffer.
+
+## GUI
+
+`GUI` (or `Gui`) is a shell meta-command that switches to a small desktop
+drawn through `framebuffer.cpp`. The top bar shows the handoff resolution and
+the taskbar lists both windows; the System window reports the display, pointer,
+and boot ABI, and the Controls window is a short usage card.
+
+- Mouse: the 8042 auxiliary port streams three-byte packets on IRQ12, and a
+  USB HID boot mouse is polled through UHCI or xHCI. All sources feed the same
+  position and button state; the System window labels the active source
+  (`PS/2 IRQ12`, `USB HID`, or `PS/2 + USB HID`). The GUI saves and restores
+  the pixels under the 12x19 arrow.
+- Windows: click to raise, drag the title bar to move (clamped below the top
+  bar and above the taskbar), close with the red `[x]`, and restore from the
+  taskbar button.
+- Input: `Esc` (from the PS/2 keyboard or serial console) exits the desktop,
+  clears the screen, and the shell repaints its TUI. Other keys are drained so
+  they do not leak into the shell input line.
+
+The desktop runs entirely on the framebuffer primitives: `pixel`,
+`fill_rect`, `draw_rect`, `line`, and the shared 10x16 glyphs. Repaints are
+throttled to every other 100 Hz tick while dragging, and pointer movement only
+restores and redraws the small cursor rectangle.
+
+## USB input
+
+USB input has two host-controller backends behind the same HID boot-mouse
+interface: UHCI (USB 1.1) and xHCI (USB 3.0). `usb.cpp` tries UHCI first and,
+when it finds no UHCI mouse, hands off to `xhci.cpp`. Both feed
+`usb::poll_mouse()`, so the GUI sees PS/2 and USB input through one interface.
+
+### UHCI (`source/module/AMD64/usb.cpp`)
+
+It scans PCI for base class `0x0C`, subclass `0x03`, and programming interface
+`0x00`, enables I/O and bus-master access, and uses BAR4 as the register block.
+
+- Two frames come from the physical frame allocator: one 4 KiB frame list and
+  one 4 KiB schedule page holding two queue heads, the setup/report/scratch
+  buffers, and a pool of 48 transfer descriptors. All addresses are physical
+  and identity-reachable.
+- Frame-list entries alternate between the control and interrupt queue heads,
+  so control transfers run at 500 Hz and the interrupt endpoint is polled at
+  500 Hz without depending on the Vf bit.
+- Control transfers build a SETUP TD, one DATA TD per endpoint packet, and a
+  STATUS TD in the opposite direction. The 11-bit maximum-length field is
+  encoded as `n - 1` (zero-length is `0x7FF`), IN data TDs set Short Packet
+  Detect, and low-speed devices set the low-speed status bit. Completion
+  polls the ACTIVE bit (bit 23) and checks the stall/babble/CRC/bitstuff error
+  bits.
+- Enumeration reads the first eight device-descriptor bytes at address 0,
+  issues `SET_ADDRESS`, reads the full device descriptor, reads the
+  configuration descriptor in two steps, selects a HID interface with boot
+  protocol 2, finds its interrupt IN endpoint, sends `SET_CONFIGURATION`,
+  `SET_PROTOCOL(0)`, and `SET_IDLE(0)`, then leaves one interrupt TD armed.
+
+### xHCI (`source/module/AMD64/xhci.cpp`)
+
+It scans for base class `0x0C`, subclass `0x03`, programming interface `0x30`,
+and maps BAR0 (32- or 64-bit memory BAR) identity-style with caching disabled,
+so the register block is reachable even when it sits above the 1 GiB identity
+map.
+
+- The controller is reset, `CONFIG.MaxSlotsEn` is set, and the DCBAA, command
+  ring, event ring, ERST, input/device contexts, EP0 ring, and interrupt ring
+  are allocated as 4 KiB frames (256 TRBs per ring, 64-byte aligned).
+- Ports are reset with `PORTSC.PR`; the speed ID selects the initial EP0 max
+  packet. Enumeration uses Enable Slot, Address Device, Evaluate Context when
+  `bMaxPacketSize0` changes, and Configure Endpoint commands.
+- Control transfers write Setup, Data, and Status TRBs with the control word in
+  dword 3; the first TRB is published with an invalid cycle bit and flipped
+  only after the whole TD is in the ring. The interrupt endpoint is a single
+  Normal TRB with IOC and is re-armed after every completion.
+- Event consumption tracks the consumer cycle and writes ERDP after each event.
+  Transfer-event length is the residual byte count, so the actual report size
+  is `requested - residual`. USB 2.0 devices on an xHCI USB2 port and USB 3.0
+  devices on a SuperSpeed port both use the same path.
+
+EHCI is not implemented. A machine whose only USB controller is EHCI and that
+does not expose a UHCI or xHCI function keeps using PS/2 or shows no pointer.
+
+## Storage and filesystem
+
+`block::initialize()` probes the four IDE PIO channels and, via PCI BAR5, an
+AHCI controller. Each device exposes 512-byte sector reads and writes. The boot
+disk is recognized by the stage-1 boot string or by an MBR partition of type
+`0xEF` (EFI System Partition); `data_device(index)` returns the Nth non-boot
+device, and each valid FAT32 volume is mounted at `/disk<index+1>` (up to four
+volumes). `format diskN` formats and mounts the Nth data disk; it refuses to
+touch a boot device. The AArch64 port provides the
+same block interface over virtio-mmio (legacy and modern transports), so the
+FAT32, `File`, and shell layers are shared unchanged.
+
+`fat32::format()` writes an MBR with one type-`0x0C` partition, the FAT32 boot
+sector, FSInfo and its backup, both FAT copies, and a zeroed root cluster.
+`fat32::mount()` loads the first FAT into the heap and validates the BPB. The
+driver implements short 8.3 names plus VFAT long-name entries for ASCII paths,
+with `~N` short-name generation, `.`/`..` entries, cluster-chain allocation and
+freeing, and directory growth.
+
+Because the whole FAT is held in the kernel heap, the formatter chooses the
+smallest cluster size that keeps the FAT within an 8 MiB budget (an 8 GiB
+volume gets 4 KiB clusters and an 8 MiB FAT; the 64 MiB test disk stays at
+512-byte clusters). Volumes whose FAT would exceed the budget — larger than
+roughly 64 GiB at the maximum 32 KiB cluster size, or foreign volumes with an
+oversized FAT — are rejected with a reason instead of attempting an allocation
+the 64 MiB heap cannot satisfy. A disk smaller than about 33 MiB is likewise
+rejected because FAT32 requires at least 65,525 clusters.
+
+`File` wraps a FAT32 entry and provides `open`, `close`, `read`, `write`,
+`seek`, `truncate`, `size`, `tell`, `kind`, and `name`. It is the handle the
+future user-mode loader will use. `binLoad`, rename, and directory-entry
+timestamps are still deferred; address spaces and user mode come next.
+
+Writes go straight to the block device and are durable when the call returns:
+IDE PIO issues `FLUSH CACHE` at the end of every write, AHCI issues a
+`FLUSH CACHE` command after its batched transfers, and both FAT copies are
+updated whenever a FAT sector changes. `write_at` grows the cluster chain,
+handles unaligned and multi-cluster writes with read-modify-write, and updates
+the short directory entry's first-cluster and size fields. `truncate` updates
+the directory entry before releasing clusters, and zeros the unused tail of the
+final cluster so a later extend cannot expose truncated bytes. FSInfo free and
+next-free counters are maintained as advisory state and re-derived from the FAT
+at mount time.
+
+Shell operations:
+
+```text
+format diskN    format the Nth data disk and mount /diskN
+disks           list block devices and the mount state
+ListDirectories [path]  list directories (default: current directory)
+ListFiles [path]        list files with their full paths
+FileSystemTree [path]   print a recursive directory tree
+mkdir <path>    create a directory
+rmdir <path>    remove an empty directory
+mkfile <path>   create an empty file
+rmfile <path>   remove a file
+write <path> <text>   create or overwrite a file with text
+append <path> <text>  append text to a file
+cat <path>      print a file
+disktest        run the read/write/truncate/extend self-test
+```
+
+Known limitations: long names are ASCII-only, directory-entry timestamps are
+not written, the in-memory FAT caps readable/formattable volumes at roughly
+64 GiB, and serial RX interrupts are not enabled yet, so the shell polls the
+UART actively instead of halting.
+
+## Interrupt behavior
+
+There are 32 exception stubs and 16 IRQ stubs. Exceptions push a uniform
+`cu::InterruptFrame`; hardware interrupts push an error-code placeholder first.
+The dispatch path prints the vector name, error code, `CR2`, `RIP`, `CS`,
+`RFLAGS`, and the general-purpose registers, then halts. `#DF` runs on IST1.
+
+The timer and keyboard IRQs are enabled. Other PIC lines remain masked.
+
+On AArch64, a 16-entry vector table saves `x0`–`x30` plus `ELR_EL1` and
+`SPSR_EL1`; GICv2 interrupts are acknowledged and completed, the EL1 generic
+timer is enabled at 100 Hz, and PSCI `SYSTEM_RESET` handles `reboot`.
+
+## Shell
+
+The shell reads both COM1 and the PS/2 keyboard. It supports line editing with
+backspace, preserves shift/caps-lock behavior, and ignores extended keys.
+
+Paths are built from whitespace-separated components, so `mkdir . a` creates
+`./a` and `mkdir .. a` creates `../a`. Quote a component that contains spaces,
+for example `mkdir "/disk1/Hello Directory"`. `.` is the current directory,
+`..` is its parent, and `...` is a writable in-memory cache file belonging to
+that directory. The cache is not stored on FAT32, does not appear in
+`ListFiles` or `FileSystemTree`, and disappears when the shell exits. Commands
+that take more than one path (`cp`,
+`mv`, `write`, `append`) consume one token per path, so quote names that
+contain spaces there.
+
+```text
+help    show this command list
+info    boot information and kernel version
+mem     firmware memory map and allocator state
+vm      page tables, CR3, and kernel address translations
+heap    kernel heap usage and free-list statistics
+format  format diskN and mount it at /diskN
+disks   list block devices and mounted volumes
+ListDirectories  list directories in a path
+ListFiles        list files in a path with their full paths
+FileSystemTree   print a recursive directory tree
+ListTasks        list background tasks
+ListConnects     list UDP connections
+mkdir   create a directory
+rmdir   remove an empty directory
+mkfile  create an empty file
+rmfile  remove a file
+write   create/overwrite a file: write PATH TEXT
+append  append text to a file: append PATH TEXT
+cat     print a file: cat PATH
+disktest run the hard-disk read/write self-test
+ticks   PIT ticks and elapsed wall time
+clear   clear the text console
+Gui     open the VBE/GOP desktop; Esc returns to the shell
+ReloadKernel [path]  warm-reload the kernel and refresh boot data
+reboot  reset the machine through the keyboard controller
+halt    stop the processor
+```
+
+## Kernel hot reload
+
+`ReloadKernel [path]` replaces the running kernel image in place, without a
+machine reset, and starts the new image at its normal entry point. With no
+argument the AMD64 port reads the flat image from boot LBA 65 (the image that
+booted the machine), falling back to the running image when the firmware path
+has no kernel LBA; the AArch64 port always reloads the running Image from
+memory, because QEMU supplies AArch64 kernels with `-kernel`. A
+path may point at a flat image that is already stored in the mounted FAT32
+volume. On AArch64 the loader understands both a Linux-style Image (it skips
+the 64-byte header plus `text_offset` padding) and a raw flat payload.
+
+The reload is staged entirely in memory before anything is overwritten:
+
+1. The image is read into the kernel heap and size-checked (the flat AMD64
+   image must start with the `CLI; CLD` entry bytes).
+2. The boot record and its memory map are copied to stable low pages, and a
+   minimal identity/higher-half page table plus the trampoline are built
+   below 1 MiB (AMD64). AArch64 reserves contiguous frames for the
+   trampoline and payload, outside the destination range.
+3. The trampoline installs the reload page table, copies the image over the
+   kernel at `0x100000` (AMD64) or `0x40100000` (AArch64), flushes caches, and
+   jumps to the kernel entry.
+
+The AMD64 handoff uses these low pages (all below 1 MiB and outside the
+firmware map): `0x8000` `BootInfo` copy, `0x10000` memory map, `0x9000`–`0xB000`
+reload page tables, `0xC000` trampoline, and `0x20000`–`0x98000` staged
+image. Installing the reload page table before the copy is required: the
+destination covers the old kernel's `.bss`, heap, and page tables, and a
+translation re-walk during the copy would otherwise fault.
+
+The new kernel therefore restarts from scratch and automatically refreshes
+its kernel data: it reads the staged `cu::BootInfo` and memory map on AMD64,
+or reparses the device tree on AArch64, then reinitializes the console, GDT/TSS
+or vectors, frame allocator, page tables, heap, block devices, FAT32 mounts,
+threads, and the shell. The post-reload banner reports the refreshed record
+(for example `firmware map: 6 entries at 0x10000` instead of the firmware
+address `0x6100`). Every intermediate live pointer from the old kernel is
+discarded; only the staged boot data (the `BootInfo`/memory map on AMD64, or
+the reserved device tree on AArch64) and the copied image survive the
+handoff.
+
+The UEFI loader embeds the kernel in its PE/COFF image and does not publish a
+kernel LBA, so a no-argument reload falls back to the running image there. To
+reload a different image on UEFI, use the path form and place the flat image
+on the data volume. The shell acquires the filesystem lock while reading the
+path, so the source file is stable while it is staged.
+
+## Verification performed
+
+- `python build.py --test` boots the raw BIOS image, the BIOS ISO, and a
+  q35/AHCI disk configuration. Each run validates the banner, subsystem
+  initialization, serial command handling, E820 output, page-table
+  translations, heap statistics, FAT32 format/mount, long-name directory and
+  file creation/listing/deletion, text writes and reads, and PIT tick output.
+- The `disktest` command writes 8229 bytes of a deterministic pattern in
+  deliberately unaligned chunks, unmounts and remounts to force every byte back
+  from the device, verifies the content, truncates to 777 bytes and re-verifies
+  across a second remount, seeks to offset 1000 and extends the file, then
+  re-verifies the extension across a third remount before deleting it.
+- `python build.py --test-uefi` boots both the UEFI ESP and the UEFI ISO under
+  the bundled EDK2 firmware and exercises the same storage command sequence
+  plus the UEFI loader's serial progress and GOP framebuffer reporting.
+- The test harness waits for the TUI shell's ready marker and follows every
+  command with the synchronous `Wait` meta command. Input is paced to the
+  polled 115200-baud UART because the TUI redraws the input row after each
+  keystroke and a 16-byte FIFO would otherwise drop command bytes.
+- Every boot runs the page-table self-test before interrupts are enabled; a
+  failed mapping, split, access, or teardown panics instead of continuing.
+- Every boot runs the heap self-test; it verifies alignment, growth under a
+  256 KiB allocation, content preservation across growth, and full coalescing
+  after free. The `heap` command reports a single coalesced free block after
+  initialization.
+- The `vm` command reports `CR3`, the page-table frame count, and the live
+  translations used by the kernel.
+- QEMU monitor `sendkey` typed `help` through the PS/2 keyboard path.
+- QEMU monitor `nmi` exercised the exception dispatcher; the kernel printed
+  `vector 2: Non-maskable Interrupt`, the register frame, and halted safely.
+- The `reboot` command reset the VM through the 8042 controller.
+- A 2 GiB guest boot through the BIOS path confirmed that the frame allocator
+  caps itself to the 1 GiB region covered by the stage-2 page tables.
+- The UEFI loader booted with a 19-entry converted UEFI memory map; the kernel,
+  page tables, heap, and shell all initialized without kernel-side UEFI code.
+- The BIOS stages were also booted from a padded 2.88 MiB floppy image to
+  confirm the `AH=08h` geometry query and signature-checked fallback work with
+  a non-1.44 MiB geometry.
+- The padded raw BIOS image and both ISOs were booted on q35/AHCI with 2 GiB
+  RAM and a second disk present. The raw image is padded to 1.44 MiB because
+  some SATA/AHCI firmware refuses very small disks.
+- The A20 probe was corrected to read the low alias: the previous check read
+  the high alias and always reported enabled, so the enable path could be
+  skipped when firmware left A20 off.
+- Port `0xE9` traces were captured for every path; all report `sig=ok`,
+  `copy=ok`, and the kernel banner.
+- The VGA text buffer constant was corrected from `u16` to `uptr`: `0xB8000`
+  previously truncated to `0x8000`, so the kernel console wrote to low memory
+  and the BIOS screen appeared hung even though the kernel was running.
+- QEMU screendumps confirm the BIOS VBE and UEFI GOP framebuffer consoles
+  both display the kernel banner and shell. The UEFI loader reports
+  framebuffer `0x80000000`, 800x600 BGRX under the bundled EDK2 firmware.
+- The BIOS path selects Bochs VBE mode `0x0144` (1024x768x32, direct colour,
+  linear framebuffer at `0xFD000000`), shows the text console on the linear
+  framebuffer, and renders the `Gui` desktop. Scripted QMP runs move the PS/2
+  pointer, raise a window, drag it by the title bar, close the Controls
+  window, restore it from the taskbar, and exit with Esc. The same desktop
+  was exercised under EDK2 at 800x600.
+- QEMU runs with `-usb -device usb-mouse` (UHCI) and with
+  `-machine q35 -device qemu-xhci -device usb-mouse,bus=xhci.0` (xHCI) both
+  report `[ok] USB HID mouse`; the GUI labels the pointer `PS/2 + USB HID`,
+  and scripted interactions produced 29 HID reports through each controller's
+  interrupt endpoint while the PS/2 path remained available.
+- A host-side inspection of the formatted data disk confirmed the MBR
+  partition, FAT32 BPB, FAT entries, FSInfo signatures, and a `UEFI SATA`
+  VFAT long-name entry whose checksum matches its generated `UEFISA~1` short
+  name.
+- Storage commands were exercised over IDE PIO, AHCI, BIOS, and UEFI. Format
+  completes in roughly seven seconds over polled IDE PIO and faster over AHCI
+  with batched sector commands.
+- `llvm-readobj` confirms the kernel load segment has VMA
+  `0xFFFFFFFF80100000`, LMA `0x00100000`, and a separate zero-fill `.bss`
+  segment.
+- `python build.py --arch aarch64 --test` boots the Image under QEMU virt with
+  a virtio-blk data disk and exercises the same storage command sequence:
+  device-tree memory map, MMU self-test, heap self-test, FAT32 format and
+  mount, long-name files and directories, text writes and reads, `disktest`,
+  and timer ticks.
+- `llvm-readobj` confirms the AArch64 kernel text is linked at `0x40100000`,
+  the vector table symbol is 2 KiB aligned, and the two `PT_LOAD` segments
+  carry matching virtual and physical addresses. The generated Image carries
+  the `ARM\x64` header, `text_offset` `0x80000`, and a `code0` branch to the
+  entry.
+- `python build.py --test-reload` boots the raw BIOS image, runs shell
+  commands, issues `ReloadKernel`, and confirms a second kernel banner, a
+  second shell, and a post-reload `mem` report. The refreshed boot record
+  shows `entries at 0x10000` instead of the firmware's `0x6100`, proving the
+  new kernel consumed the staged BootInfo and memory map rather than stale
+  pointers.
+- `python build.py --arch aarch64 --test-reload` performs the same check
+  under QEMU virt; the reloaded kernel reparses the device tree and republishes
+  the same usable/reserved map before the shell returns.
+- A reload from a mounted volume was exercised on both targets by injecting
+  `binary/AArch64/CuKernel.img` and the AMD64 flat image into a FAT32 data
+  image with `DevTools/fat32_put.py` and issuing
+  `ReloadKernel /disk1/CuKernel.img` / `ReloadKernel /disk1/CuKernel.bin`.
+  The AArch64 path skipped the Linux Image header and copied only the payload;
+  a raw `llvm-objcopy -O binary` payload without that header also reloaded
+  successfully.
+- The no-argument reload was exercised on the UEFI ESP. Its loader embeds the
+  kernel and publishes no kernel LBA, so the read from LBA 65 failed the
+  signature check and the reload fell back to the running image; the new
+  kernel still reported the refreshed map at `0x10000`.
+
+## Debugging boot
+
+The AMD64 boot paths write compact traces to QEMU's debug console (I/O port
+`0xE9`). The BIOS trace is mirrored to COM1 as well, and the UEFI loader
+already prints to COM1. The test targets add `-debugcon file:...` and leave
+logs in `build/`:
+
+```text
+build/debug-bios-raw.log
+build/debug-bios-iso.log
+build/debug-uefi-esp.log
+build/debug-uefi-iso.log
+```
+
+Example BIOS traces:
+
+```text
+1S2 drive=0x80
+S2 e820=0x0006
+S2 load ext sig=ok OK
+S2 copy=ok
+S2 jump
+```
+
+```text
+1S2 drive=0x00
+S2 e820=0x0006
+S2 load chs geo 12/02
+sig=ok OK
+S2 copy=ok
+S2 jump
+```
+
+`geo 12/02` is hexadecimal: 18 sectors per track, 2 heads. Stage 2 verifies the
+first eight kernel bytes before and after the copy, so `sig=bad` or a missing
+`copy=ok` identifies a bad read or an A20/copy failure.
+
+The BIOS stage also leaves VGA markers that survive a hang and are cleared when
+the kernel console initializes:
+
+```text
+row 4: a = building tables, b = tables built, c = paging enabled,
+       d = protected mode
+row 5: L = long mode, C = copy verified, J = about to jump,
+       X = copy verification failed
+```
+
+For manual QEMU runs, add the sink yourself:
+
+```sh
+DevTools/QEMU/qemu-system-x86_64.exe ... \
+  -debugcon file:build/debug.log -serial stdio
+```
+
+The AArch64 target has no port-I/O debug console; the PL011 serial port is
+its only trace path, and `-serial stdio` captures it.
+
+VMware can attach a serial port to a file; the BIOS trace is mirrored to COM1,
+and the UEFI loader prints there, so this captures the same progress and
+failure messages without needing port `0xE9`. The BIOS VGA markers remain
+visible in a screenshot even when serial output is not configured.
+
+## Binary formats
+
+The CuEx, CuDL, CuSL, and CuKM formats are specified in
+[`other/CuFormats/SPEC.md`](other/CuFormats/SPEC.md). They share one fixed
+CuPack container: a 256-byte header, a sorted table of contents, a UTF-8
+string table, and named members such as `import.tab`, `binary/binary.tab`,
+and `resource/resource.tab`. The earlier MXA-based container draft is kept
+in `other/CuFormats/MXA-DRAFT.md` as a transport reference.
+
+The first host tool for the MXA profile lives in
+[`DevTools/CuLinker`](DevTools/CuLinker/README.md). It links ELF64 `ET_REL`
+objects into an MXA-packaged **CuEx** whose segments are members named
+`seg/<n>`, alongside `root/magic`, `root/manifest`, and `root/strings`. It
+supports static non-PIE linking and a limited PIE mode, reopens and validates
+its own output with `MxaReader`, and can also unfold the member tree:
+
+```sh
+python DevTools/CuLinker/culinker.py obj/ -o CuEx/app.cuex --entry _start
+```
+
+CuEx is implemented at the writer/linker level and by a minimal kernel-side
+reader/loader. CuDL, CuSL, and CuKM writers and readers have not been
+implemented yet.
+
+`DevTools/fat32_put.py` creates a FAT32 data image (using the same MBR/FAT
+layout as `fat32::format`) and injects CuEx files into it. Each attached data
+image is mounted at `/disk1`, `/disk2`, … in probe order:
+
+```sh
+python DevTools/fat32_put.py --format build/data.img CuExTest/Cpp/build/main.cuex
+```
+
+VMware does not accept a bare `.img`; wrap it as a VMDK and attach
+`build/data.vmdk` instead:
+
+```sh
+python DevTools/make_vmdk.py build/data.img
+```
+
+Boot with `build/data.img` (or its VMDK) as a data disk and run the image.
+With several data disks, use the mount the kernel printed at boot, for example
+`run /disk2/main.cuex`:
+
+```text
+cukernel> run /disk1/main.cuex
+run: entering ring 3
+hello from a CuEx C++ program
+run: program exited with code 91
+```
+
+The current loader is deliberately narrow: it accepts non-PIE CuEx images with
+no relocations, imports, or dependencies; maps segments at the linker base
+(1 TiB for the example) and the stack at 2 TiB; and implements only the `write`
+and `exit` `int 0x80` calls. NX is disabled until the inherited kernel page
+tables are audited for bit 63; the loader still never creates a W+X segment.
+The kernel-side MXA reader checks container bounds, offsets, and raw block
+lengths, but it does not verify the SHA-256 digests yet. See
+[`DevTools/CuLinker/README.md`](DevTools/CuLinker/README.md) for the host
+side and the example under `CuExTest/Cpp/`.
+
+## Next stage
+
+1. Turn the current loader into an address-space object: arbitrary user bases,
+   demand-mapped user pages, an initial stack with `argc`/`argv`/`envp`, and
+   teardown after a user fault.
+2. Enable NX after auditing the inherited page tables; add CuEx relocations,
+   PIE images, CuDL import/dependency resolution, and a broader syscall table.
+3. Add kernel threads and a preemptive scheduler; then user-level processes and
+   threads.
+4. Add APIC/IOAPIC, SMP startup, per-CPU state, and locking; then multicore
+   scheduling.
+5. Add serial RX interrupts (removing the shell's active polling), FAT32
+   writes/rename/timestamps, and persistent filesystem image tooling.
+6. Grow the AArch64 port: framebuffer and text console, UEFI/ACPI boot, GICv3
+   and interrupt-driven virtio, SMP startup, and the same user-mode stages as
+   AMD64.
+
+## Originality
+
+All CuKernel source in this repository was written for this project. The code
+uses architectural interfaces (BIOS `INT 13h`, `INT 15h/E820`, UEFI boot
+services and GOP, El Torito, x86-64 paging, IDT/GDT/TSS, 8259 PIC, 8254 PIT,
+PS/2, 16550 UART) and standard ABI/layout definitions. It does not incorporate
+code from another kernel or bootloader. The framebuffer console font bitmaps
+were rasterized from Consolas Bold for this project; they can be replaced with
+any 10x16 bitmap font if a different license is preferred.

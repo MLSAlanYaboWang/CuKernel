@@ -1,0 +1,55 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "CuKernel: build",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py"],
+			"group": { "kind": "build", "isDefault": true },
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: run in QEMU",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--run"],
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: smoke test",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--test"],
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: build AArch64",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--arch", "aarch64"],
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: run AArch64 in QEMU",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--arch", "aarch64", "--run"],
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: AArch64 smoke test",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--arch", "aarch64", "--test"],
+			"problemMatcher": []
+		},
+		{
+			"label": "CuKernel: clean",
+			"type": "shell",
+			"command": "python",
+			"args": ["build.py", "--clean"],
+			"problemMatcher": []
+		}
+	]
+}
