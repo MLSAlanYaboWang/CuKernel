@@ -74,9 +74,9 @@ Verified in QEMU 6.2.0 with a 256 MiB PC using SeaBIOS and EDK2:
 - 256-entry IDT with 32 exception and 16 IRQ gates installed
 - 8259 PIC remapped to vectors `0x20`–`0x2F`
 - PIT at 100 Hz and a scancode-set-1 keyboard driver
-- PS/2 mouse on IRQ12 plus UHCI and xHCI USB HID boot mice (USB 1.1 and USB
-  3.0 ports), with a three-byte packet decoder, signed-delta handling, and
-  screen clamping
+- PS/2 mouse on IRQ12 plus UHCI and xHCI USB HID mice (USB 1.1 and USB 3.0
+  ports), with relative boot reports, absolute report-protocol axes parsed
+  from the HID report descriptor, signed handling, and screen clamping
 - linear framebuffer text console on both firmware paths (VBE on BIOS, GOP on
   UEFI) with a VGA text fallback, plus COM1 serial mirroring
 - `Gui` desktop: gradient background, draggable windows, close buttons,
@@ -469,8 +469,9 @@ AMD64 headers:
 - `head/AMD64/idt.hpp` — IDT API
 - `head/AMD64/interrupts.hpp` — `InterruptFrame`, vector constants, names
 - `head/AMD64/pic.hpp`, `pit.hpp`, `keyboard.hpp`, `mouse.hpp`, `serial.hpp`
+- `head/AMD64/hid.hpp` — shared HID report-descriptor parser and mouse layout
 - `head/AMD64/usb.hpp` — USB mouse dispatch and HID report type
-- `head/AMD64/xhci.hpp` — xHCI controller and HID boot-mouse polling
+- `head/AMD64/xhci.hpp` — xHCI controller and HID mouse polling
 - `head/AMD64/console.hpp` — framebuffer/VGA console and formatting API
 - `head/AMD64/framebuffer.hpp` — pixel, rectangle, line, and glyph primitives
 - `head/AMD64/gui.hpp` — desktop entry point and availability check
@@ -601,8 +602,10 @@ the taskbar lists both windows; the System window reports the display, pointer,
 and boot ABI, and the Controls window is a short usage card.
 
 - Mouse: the 8042 auxiliary port streams three-byte packets on IRQ12, and a
-  USB HID boot mouse is polled through UHCI or xHCI. All sources feed the same
-  position and button state; the System window labels the active source
+  USB HID mouse is polled through UHCI or xHCI. Boot mice send relative
+  deltas; report-protocol devices (VMware's virtual mouse, QEMU `usb-tablet`)
+  send absolute axes that are scaled to the framebuffer. All sources feed the
+  same position and button state; the System window labels the active source
   (`PS/2 IRQ12`, `USB HID`, or `PS/2 + USB HID`). The GUI saves and restores
   the pixels under the 12x19 arrow.
 - Windows: click to raise, drag the title bar to move (clamped below the top
@@ -619,10 +622,23 @@ restores and redraws the small cursor rectangle.
 
 ## USB input
 
-USB input has two host-controller backends behind the same HID boot-mouse
+USB input has two host-controller backends behind the same HID mouse
 interface: UHCI (USB 1.1) and xHCI (USB 3.0). `usb.cpp` tries UHCI first and,
 when it finds no UHCI mouse, hands off to `xhci.cpp`. Both feed
 `usb::poll_mouse()`, so the GUI sees PS/2 and USB input through one interface.
+
+The UHCI path supports both relative boot mice and report-protocol devices
+with absolute axes. In particular, VMware's virtual USB mouse presents HID
+class 3 / protocol 0 with 16 button bits and 16-bit absolute X/Y; it is
+decoded from its HID report descriptor and the GUI scales the axes to the
+framebuffer. QEMU's `usb-tablet` uses the same absolute path.
+
+In VMware the virtual machine must expose a USB controller and a virtual HID
+mouse. The current BIOS/UEFI VMX files use `usb.present = "TRUE"` and the
+`VMware Virtual USB Mouse`; the kernel enumerates it on UHCI and reports
+`[ok] USB HID mouse`. Enabling only the xHCI controller while leaving the
+mouse on an EHCI-only host controller does not provide a path (EHCI is not
+implemented).
 
 ### UHCI (`source/module/AMD64/usb.cpp`)
 
@@ -644,9 +660,19 @@ It scans PCI for base class `0x0C`, subclass `0x03`, and programming interface
   bits.
 - Enumeration reads the first eight device-descriptor bytes at address 0,
   issues `SET_ADDRESS`, reads the full device descriptor, reads the
-  configuration descriptor in two steps, selects a HID interface with boot
-  protocol 2, finds its interrupt IN endpoint, sends `SET_CONFIGURATION`,
-  `SET_PROTOCOL(0)`, and `SET_IDLE(0)`, then leaves one interrupt TD armed.
+  configuration descriptor in two steps, and collects every HID class
+  interface with an interrupt IN endpoint.
+- For each candidate it fetches the HID report descriptor and parses the
+  input items: button bits, X/Y bit offsets, signedness, relative/absolute
+  mode, logical ranges, and any report ID. The first interface that declares
+  X/Y axes is selected; the report length becomes the interrupt transfer
+  length. If no descriptor parses, a protocol-2 interface falls back to the
+  3-byte boot report and `SET_PROTOCOL(0)`.
+- `SET_IDLE(0)` is then sent and one interrupt TD stays armed. Relative
+  reports update `MouseReport::dx/dy`; absolute reports are normalized to
+  0..32767 in `MouseReport::x/y` and scaled to the framebuffer by `mouse.cpp`.
+- Report-protocol parsing covers VMware's virtual mouse (absolute, 16
+  buttons) and QEMU's `usb-tablet`; boot mice in either protocol also work.
 
 ### xHCI (`source/module/AMD64/xhci.cpp`)
 
@@ -664,7 +690,10 @@ map.
 - Control transfers write Setup, Data, and Status TRBs with the control word in
   dword 3; the first TRB is published with an invalid cycle bit and flipped
   only after the whole TD is in the ring. The interrupt endpoint is a single
-  Normal TRB with IOC and is re-armed after every completion.
+  Normal TRB with IOC and is re-armed after every completion. Its transfer
+  length is the report size from the shared HID layout (or the boot 3-byte
+  fallback), and completions are decoded by the same relative/absolute logic
+  as UHCI.
 - Event consumption tracks the consumer cycle and writes ERDP after each event.
   Transfer-event length is the residual byte count, so the actual report size
   is `requested - residual`. USB 2.0 devices on an xHCI USB2 port and USB 3.0
@@ -672,6 +701,9 @@ map.
 
 EHCI is not implemented. A machine whose only USB controller is EHCI and that
 does not expose a UHCI or xHCI function keeps using PS/2 or shows no pointer.
+Both controller backends share `head/AMD64/hid.hpp`, so boot/relative mice and
+absolute report-protocol devices (VMware's virtual mouse, QEMU's `usb-tablet`)
+work on either UHCI or xHCI.
 
 ## Storage and filesystem
 
@@ -908,6 +940,12 @@ path, so the source file is stable while it is staged.
   report `[ok] USB HID mouse`; the GUI labels the pointer `PS/2 + USB HID`,
   and scripted interactions produced 29 HID reports through each controller's
   interrupt endpoint while the PS/2 path remained available.
+- `usb-tablet` exercises the absolute report path on both controllers: QMP
+  absolute events at `(0,0)`, `(16384,16384)`, and `(6000,24000)` of 32767
+  placed the GUI cursor at `(1,2)`, `(512,385)`, and `(188,563)` on a
+  1024x768 screen through UHCI and through xHCI. VMware's virtual USB mouse
+  reports the same absolute HID layout (protocol 0, 16 buttons, 16-bit X/Y)
+  and enumerates as `[ok] USB HID mouse` in a VMware virtual machine.
 - A host-side inspection of the formatted data disk confirmed the MBR
   partition, FAT32 BPB, FAT entries, FSInfo signatures, and a `UEFI SATA`
   VFAT long-name entry whose checksum matches its generated `UEFISA~1` short

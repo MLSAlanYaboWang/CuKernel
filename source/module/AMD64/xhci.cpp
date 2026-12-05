@@ -1,4 +1,5 @@
 #include "AMD64/cpu.hpp"
+#include "AMD64/hid.hpp"
 #include "AMD64/io.hpp"
 #include "AMD64/lib.hpp"
 #include "AMD64/memory.hpp"
@@ -90,6 +91,7 @@ u8 g_slot = 0;
 u8 g_endpoint = 0;
 u8 g_endpoint_packet = 8;
 bool g_mouse = false;
+hid::MouseLayout g_layout;
 
 u32 pci_read32(u8 bus, u8 device, u8 function, u8 offset)
 {
@@ -522,6 +524,21 @@ u8* descriptor_buffer()
     return reinterpret_cast<u8*>(static_cast<uptr>(g_report_phys));
 }
 
+u16 interrupt_length()
+{
+    u16 length = g_endpoint_packet;
+    if (g_layout.valid && g_layout.report_bytes != 0) {
+        length = g_layout.report_bytes;
+    }
+    if (length < 3) {
+        length = 3;
+    }
+    if (length > 64) {
+        length = 64;
+    }
+    return length;
+}
+
 bool arm_interrupt()
 {
     if (!ring_ensure(g_interrupt_ring, 1, true)) {
@@ -530,7 +547,7 @@ bool arm_interrupt()
     const u64 buffer = reinterpret_cast<uptr>(report_buffer());
     ring_write(g_interrupt_ring, static_cast<u32>(buffer),
                static_cast<u32>(buffer >> 32),
-               static_cast<u32>(g_endpoint_packet),
+               static_cast<u32>(interrupt_length()),
                (g_interrupt_ring.cycle & 1U) | (1U << 10) | (1U << 5));
     const u32 dci = 2U * g_endpoint + 1U;
     doorbell(g_slot, dci);
@@ -543,6 +560,14 @@ bool get_descriptor(u8 slot, u32 max_packet, u8 type, u8 index, u16 length,
     u8 setup[8];
     make_setup(setup, 0x80, 0x06,
                static_cast<u16>(type) << 8 | index, 0, length);
+    return control_transfer(slot, max_packet, setup, destination, length);
+}
+
+bool get_report_descriptor(u8 slot, u32 max_packet, u8 interface,
+                           u16 length, u8* destination)
+{
+    u8 setup[8];
+    make_setup(setup, 0x81, 0x06, 0x2200, interface, length);
     return control_transfer(slot, max_packet, setup, destination, length);
 }
 
@@ -614,10 +639,21 @@ bool enumerate(u8 slot, u32 speed, u32 port, u8& endpoint, u8& packet,
     }
 
     constexpr u16 CONFIG_CAPACITY = 256;
-    u8 first_interface = 0;
-    u8 first_config = 0;
-    bool in_mouse = false;
-    bool found = false;
+    struct Candidate {
+        u8 interface_number;
+        u8 protocol;
+        u8 endpoint;
+        u8 packet;
+        u8 interval;
+        u16 report_length;
+        bool has_endpoint;
+    };
+    constexpr u32 MAX_CANDIDATES = 4;
+    Candidate candidates[MAX_CANDIDATES] = {};
+    u32 candidate_count = 0;
+    Candidate* current = nullptr;
+    u8 config_value = 0;
+
     for (u16 offset = 0; offset + 2 <= total &&
                          offset + 2 <= CONFIG_CAPACITY;) {
         const u8 descriptor_length = buffer[offset];
@@ -627,15 +663,21 @@ bool enumerate(u8 slot, u32 speed, u32 port, u8& endpoint, u8& packet,
             break;
         }
         if (descriptor_type == 2 && descriptor_length >= 9) {
-            first_config = buffer[offset + 5];
+            config_value = buffer[offset + 5];
         } else if (descriptor_type == 4 && descriptor_length >= 9) {
-            in_mouse = buffer[offset + 5] == 3 &&
-                       buffer[offset + 7] == 2;
-            if (in_mouse) {
-                first_interface = buffer[offset + 2];
+            current = nullptr;
+            if (buffer[offset + 5] == 3 &&
+                candidate_count < MAX_CANDIDATES) {
+                Candidate& candidate = candidates[candidate_count++];
+                candidate = Candidate{};
+                candidate.interface_number = buffer[offset + 2];
+                candidate.protocol = buffer[offset + 7];
+                candidate.packet = 8;
+                candidate.interval = 10;
+                current = &candidate;
             }
         } else if (descriptor_type == 5 && descriptor_length >= 7 &&
-                   in_mouse) {
+                   current != nullptr && !current->has_endpoint) {
             const u8 address = buffer[offset + 2];
             const u8 attributes = buffer[offset + 3];
             if ((address & 0x80) != 0 && (attributes & 0x03) == 0x03) {
@@ -646,27 +688,77 @@ bool enumerate(u8 slot, u32 speed, u32 port, u8& endpoint, u8& packet,
                 if (endpoint_packet > 64) {
                     endpoint_packet = 64;
                 }
-                endpoint = address & 0x0F;
-                packet = static_cast<u8>(endpoint_packet);
-                interval = buffer[offset + 6];
-                if (interval == 0) {
-                    interval = 10;
+                current->endpoint = address & 0x0F;
+                current->packet = static_cast<u8>(endpoint_packet);
+                current->interval = buffer[offset + 6];
+                if (current->interval == 0) {
+                    current->interval = 10;
                 }
-                found = true;
-                break;
+                current->has_endpoint = true;
             }
+        } else if (descriptor_type == 0x21 && descriptor_length >= 9 &&
+                   current != nullptr) {
+            current->report_length = read_u16(buffer + offset + 7);
         }
         offset = static_cast<u16>(offset + descriptor_length);
     }
-    if (!found || first_config == 0) {
+    if (candidate_count == 0 || config_value == 0) {
         return false;
     }
 
-    if (!set_configuration(slot, max_packet, first_config)) {
+    if (!set_configuration(slot, max_packet, config_value)) {
         return false;
     }
-    (void)hid_set_protocol(slot, max_packet, first_interface);
-    (void)hid_set_idle(slot, max_packet, first_interface);
+
+    Candidate* selected = nullptr;
+    hid::MouseLayout layout{};
+    bool boot_fallback = false;
+    u8* report = descriptor_buffer();
+    for (u32 index = 0; index < candidate_count; ++index) {
+        Candidate& candidate = candidates[index];
+        if (!candidate.has_endpoint) {
+            continue;
+        }
+        u32 length = candidate.report_length;
+        if (length == 0 || length > 256) {
+            length = 256;
+        }
+        memset(report, 0, length);
+        if (!get_report_descriptor(slot, max_packet,
+                                   candidate.interface_number,
+                                   static_cast<u16>(length), report)) {
+            continue;
+        }
+        hid::MouseLayout parsed{};
+        if (hid::parse_mouse_report(report, length, parsed)) {
+            layout = parsed;
+            selected = &candidate;
+            break;
+        }
+    }
+    if (selected == nullptr) {
+        for (u32 index = 0; index < candidate_count; ++index) {
+            if (candidates[index].has_endpoint &&
+                candidates[index].protocol == 2) {
+                hid::make_boot_layout(layout);
+                selected = &candidates[index];
+                boot_fallback = true;
+                break;
+            }
+        }
+    }
+    if (selected == nullptr) {
+        return false;
+    }
+
+    if (boot_fallback) {
+        (void)hid_set_protocol(slot, max_packet, selected->interface_number);
+    }
+    (void)hid_set_idle(slot, max_packet, selected->interface_number);
+    g_layout = layout;
+    endpoint = selected->endpoint;
+    packet = selected->packet;
+    interval = selected->interval;
     return true;
 }
 
@@ -911,6 +1003,7 @@ void initialize()
     g_slot = 0;
     g_endpoint = 0;
     g_endpoint_packet = 8;
+    g_layout = hid::MouseLayout{};
 
     if (!find_controller()) {
         return;
@@ -1002,26 +1095,73 @@ bool poll_mouse(usb::MouseReport& report)
         // The Transfer Event length field is the residual, not the number
         // of bytes the device returned.
         const u32 residual = d2 & 0xFFFFFF;
-        const u32 actual =
-            residual <= g_endpoint_packet ? g_endpoint_packet - residual : 0;
+        const u32 requested = interrupt_length();
+        const u32 actual = residual <= requested ? requested - residual : 0;
         bool have_report = false;
         if ((code == COMPLETION_SUCCESS ||
-             code == COMPLETION_SHORT_PACKET) &&
-            actual >= 3) {
-            volatile u8* data = report_buffer();
-            const u8 buttons = data[0];
-            report.dx = static_cast<i32>(data[1]);
-            report.dy = static_cast<i32>(data[2]);
-            if (report.dx >= 0x80) {
-                report.dx -= 0x100;
+             code == COMPLETION_SHORT_PACKET) && actual >= 3) {
+            const u8* data = report_buffer();
+            report.absolute = false;
+            report.x = 0;
+            report.y = 0;
+            report.dx = 0;
+            report.dy = 0;
+            if (g_layout.valid) {
+                const u32 required = hid::required_bytes(g_layout);
+                bool usable = actual >= required;
+                if (usable && g_layout.uses_report_id &&
+                    data[0] != g_layout.report_id) {
+                    usable = false;
+                }
+                if (usable) {
+                    const u32 buttons = g_layout.button_count != 0
+                        ? hid::extract_bits(data, g_layout.button_bit_offset,
+                                            g_layout.button_count)
+                        : 0;
+                    report.left = (buttons & 0x01) != 0;
+                    report.right = (buttons & 0x02) != 0;
+                    report.middle = (buttons & 0x04) != 0;
+                    const u32 raw_x = hid::extract_bits(
+                        data, g_layout.x_bit_offset, g_layout.x_bits);
+                    const u32 raw_y = hid::extract_bits(
+                        data, g_layout.y_bit_offset, g_layout.y_bits);
+                    const i32 x_value = g_layout.x_signed
+                        ? hid::sign_extend(raw_x, g_layout.x_bits)
+                        : static_cast<i32>(raw_x);
+                    const i32 y_value = g_layout.y_signed
+                        ? hid::sign_extend(raw_y, g_layout.y_bits)
+                        : static_cast<i32>(raw_y);
+                    if (g_layout.x_relative) {
+                        report.dx = x_value;
+                    } else {
+                        report.absolute = true;
+                        report.x = hid::normalize_axis(
+                            x_value, g_layout.x_min, g_layout.x_max);
+                    }
+                    if (g_layout.y_relative) {
+                        report.dy = y_value;
+                    } else {
+                        report.absolute = true;
+                        report.y = hid::normalize_axis(
+                            y_value, g_layout.y_min, g_layout.y_max);
+                    }
+                    have_report = true;
+                }
+            } else {
+                const u8 buttons = data[0];
+                report.dx = static_cast<i32>(data[1]);
+                report.dy = static_cast<i32>(data[2]);
+                if (report.dx >= 0x80) {
+                    report.dx -= 0x100;
+                }
+                if (report.dy >= 0x80) {
+                    report.dy -= 0x100;
+                }
+                report.left = (buttons & 0x01) != 0;
+                report.right = (buttons & 0x02) != 0;
+                report.middle = (buttons & 0x04) != 0;
+                have_report = true;
             }
-            if (report.dy >= 0x80) {
-                report.dy -= 0x100;
-            }
-            report.left = (buttons & 0x01) != 0;
-            report.right = (buttons & 0x02) != 0;
-            report.middle = (buttons & 0x04) != 0;
-            have_report = true;
         }
         arm_interrupt();
         if (have_report) {

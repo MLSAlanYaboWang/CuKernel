@@ -2,15 +2,19 @@
 
 #include "AMD64/types.hpp"
 
-// Minimal UHCI host-controller driver for a USB HID boot-protocol mouse.
-// Enumeration uses polled control transfers; the interrupt endpoint is left
-// armed in the UHCI schedule and drained by poll_mouse().
+// Minimal UHCI host-controller driver for USB HID mice.  Boot-protocol
+// devices report relative deltas; report-protocol devices (for example
+// VMware's virtual mouse and QEMU's usb-tablet) are parsed from their HID
+// report descriptor and may report absolute axes.
 namespace cu {
 namespace usb {
 
 struct MouseReport {
-    i32 dx;
+    i32 dx;          // relative motion for boot/relative reports
     i32 dy;
+    i32 x;           // absolute position normalized to 0..32767
+    i32 y;
+    bool absolute;   // when true, use x/y instead of dx/dy
     bool left;
     bool right;
     bool middle;

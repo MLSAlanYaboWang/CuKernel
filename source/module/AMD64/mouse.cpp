@@ -237,8 +237,27 @@ State state()
 {
     usb::MouseReport report{};
     if (usb::poll_mouse(report)) {
-        g_x += report.dx;
-        g_y -= report.dy;
+        if (report.absolute) {
+            // Report-protocol tablets send absolute positions in 0..32767.
+            if (g_width > 1) {
+                g_x = static_cast<i32>(
+                    static_cast<i64>(report.x) * (g_width - 1) / 32767);
+            } else {
+                g_x = 0;
+            }
+            if (g_height > 1) {
+                g_y = static_cast<i32>(
+                    static_cast<i64>(report.y) * (g_height - 1) / 32767);
+            } else {
+                g_y = 0;
+            }
+        } else {
+            // USB HID relative reports use screen-style axes: X grows to the
+            // right and Y grows downward, so both deltas add directly.  The
+            // PS/2 path is up-positive and subtracts Y in handle_interrupt().
+            g_x += report.dx;
+            g_y += report.dy;
+        }
         clamp_position();
         g_left = report.left;
         g_right = report.right;
