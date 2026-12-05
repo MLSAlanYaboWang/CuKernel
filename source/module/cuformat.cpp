@@ -700,6 +700,38 @@ bool image_fail(Image& image, const char* message)
 
 } // namespace
 
+bool find_symbol(const Image& image, const char* name, u64& address)
+{
+    address = 0;
+    if (name == nullptr || image.symbol_count == 0 ||
+        image.manifest == nullptr) {
+        return false;
+    }
+    for (u32 index = 0; index < image.symbol_count; ++index) {
+        const usize offset = static_cast<usize>(image.symbol_table) +
+            static_cast<usize>(index) * CUEX_SYMBOL_RECORD_SIZE;
+        const u32 name_offset = read_u32(image.manifest, offset);
+        const u32 segment_index = read_u32(image.manifest, offset + 8);
+        const u64 value = read_u64(image.manifest, offset + 16);
+        const char* symbol_name = string_at(image.strings, image.strings_size,
+                                            name_offset);
+        if (symbol_name == nullptr || strcmp(symbol_name, name) != 0) {
+            continue;
+        }
+        if (segment_index >= image.segment_count) {
+            return false;
+        }
+        const Segment& segment = image.segments[segment_index];
+        if ((segment.flags & SEGMENT_EXEC) == 0 ||
+            value >= segment.mem_size) {
+            return false;
+        }
+        address = segment.vaddr + value;
+        return true;
+    }
+    return false;
+}
+
 const char* last_error()
 {
     return g_error;
@@ -904,6 +936,7 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
 
     image.segment_count = segment_count;
     image.symbol_count = symbol_count;
+    image.symbol_table = symbol_table;
     image.reloc_count = 0;
 
     for (u32 index = 0; index < segment_count; ++index) {

@@ -321,7 +321,8 @@ void release_po_images()
     g_po_image_count = 0;
 }
 
-bool load_cuex_member(const u8* blob, usize size, UserSpace& space, u64& entry)
+bool load_cuex_member(const u8* blob, usize size, UserSpace& space, u64& entry,
+                      bool plang_entry = false)
 {
     if (g_po_image_count >= MAX_PO_IMAGES) {
         console::write("run: too many Po images\n");
@@ -337,6 +338,19 @@ bool load_cuex_member(const u8* blob, usize size, UserSpace& space, u64& entry)
     if (!load_segments(image, space, image_entry)) {
         cuformat::release(image);
         return false;
+    }
+    if (plang_entry) {
+        // PCom marks the container; the generated `main` wrapper is the
+        // module main / class main / function main entry (main::main::main).
+        u64 main_address = 0;
+        if (!cuformat::find_symbol(image, poformat::PLANG_ENTRY_SYMBOL,
+                                   main_address)) {
+            console::write("run: PLang image does not export main\n");
+            cuformat::release(image);
+            return false;
+        }
+        image_entry = main_address;
+        console::write("run: PLang entry main::main::main\n");
     }
     g_po_image_count++;
     entry = image_entry;
@@ -360,6 +374,10 @@ bool load_po_package(const u8* blob, usize size, UserSpace& space, u32 depth,
         return false;
     }
 
+    const bool plang_package =
+        package.kind == poformat::KIND_POEX && package.header != nullptr &&
+        (package.header->flags & poformat::FLAG_PLANG) != 0;
+
     bool entry_found = false;
     for (u32 index = 0; index < package.member_count; ++index) {
         const poformat::Member& member = package.members[index];
@@ -369,7 +387,8 @@ bool load_po_package(const u8* blob, usize size, UserSpace& space, u32 depth,
             u64 member_entry = 0;
             if (!load_cuex_member(member.data,
                                   static_cast<usize>(member.size),
-                                  space, member_entry)) {
+                                  space, member_entry,
+                                  is_entry && plang_package)) {
                 return false;
             }
             if (is_entry) {

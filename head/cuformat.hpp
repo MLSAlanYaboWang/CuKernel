@@ -39,6 +39,7 @@ struct Image {
     u64 entry_offset;
     u64 entry_address;
     u32 symbol_count;
+    u32 symbol_table; // manifest-relative offset of the symbol records
     u32 reloc_count;
     u8* manifest;
     usize manifest_size;
@@ -52,6 +53,10 @@ bool load(const u8* blob, usize size, Image& image, const char** error = nullptr
 
 // Releases the buffers owned by load.
 void release(Image& image);
+
+// Resolves a global symbol to its virtual address in the loaded image.
+// Returns false when the symbol is absent or is not in an executable segment.
+bool find_symbol(const Image& image, const char* name, u64& address);
 
 const char* last_error();
 

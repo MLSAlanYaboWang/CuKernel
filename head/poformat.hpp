@@ -13,6 +13,14 @@ constexpr u32 MAX_DEPTH = 4;
 constexpr u16 KIND_POEX = 1;
 constexpr u16 KIND_PODL = 2;
 
+// PoEx header flags.
+// FLAG_PLANG marks an image produced by PCom: instead of entering the CuEx
+// at its _start runtime, the loader resolves PLANG_ENTRY_SYMBOL (the C
+// symbol emitted for module main / class main / function main) and enters
+// there.  The wrapper exits through the CuKernel syscall ABI itself.
+constexpr u32 FLAG_PLANG = 1u << 0;
+constexpr const char* PLANG_ENTRY_SYMBOL = "main";
+
 constexpr u16 MEMBER_CUEX = 1;
 constexpr u16 MEMBER_CUDL = 2;
 constexpr u16 MEMBER_POEX = 3;
