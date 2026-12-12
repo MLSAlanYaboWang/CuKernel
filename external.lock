@@ -13,7 +13,7 @@
   "repositories": {
     "standard_modules": {
       "tag": "v1.1.0B",
-      "commit": "81affc0ca700404b31813cff02e00b80f85ae7124378a0a1efd8fe294da9b19e"
+      "commit": "f78c672c731cda3c00dbe9127deeafb1685002d0"
     },
     "attack_test": {
       "tag": "v0.3.0B-b0",
