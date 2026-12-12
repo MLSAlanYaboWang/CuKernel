@@ -1,24 +1,24 @@
 {
   "format": 1,
-  "version": "0.3.0B",
+  "version": "1.1.0B",
   "core_abi": {
     "major": 1,
-    "minor": 0
+    "minor": 1
   },
   "module_abi": {
     "major": 1,
-    "minor": 0
+    "minor": 1
   },
   "slot_table": 1,
   "repositories": {
     "standard_modules": {
-      "tag": "v0.3.0B-b1-memory",
-      "commit": "fc2fba790ac3af3912654d6f365ce65dde8c23f3"
+      "tag": "v1.1.0B",
+      "commit": "81affc0ca700404b31813cff02e00b80f85ae7124378a0a1efd8fe294da9b19e"
     },
     "attack_test": {
       "tag": "v0.3.0B-b0",
       "commit": "180092ad4fc99de9e3b7957c8f89fb101f2ffd96"
     }
   },
-  "module_bundle_sha256": "a560b5f14ef383d4599c2f8d5e430587030ab00f7462b91b67cb2f8753007d1e"
+  "module_bundle_sha256": "4f282eb7ff268fce6cde387f427673ad46cf933bac162126e7340d39ea7e7e2d"
 }

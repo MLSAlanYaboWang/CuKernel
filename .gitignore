@@ -2,25 +2,26 @@ __pycache__/
 *.py[cod]
 
 /build/
+/dist/
 /CuEx/
-/CuExTest/Cpp/build/
+/tests/cuex/Cpp/build/
 
-/binary/BIOS/*.img
-/binary/BIOS/*.elf
-/binary/BIOS/*.map
-/binary/UEFI/
-/binary/AArch64/*.img
-/binary/AArch64/*.elf
-/binary/AArch64/*.map
-/binary/ISO/BIOS/*.iso
-/binary/ISO/UEFI/*.iso
+/dist/BIOS/*.img
+/dist/BIOS/*.elf
+/dist/BIOS/*.map
+/dist/UEFI/
+/dist/AArch64/*.img
+/dist/AArch64/*.elf
+/dist/AArch64/*.map
+/dist/ISO/BIOS/*.iso
+/dist/ISO/UEFI/*.iso
 
-# Bundled third-party binaries are not committed; use DevTools/README.md.
-/DevTools/QEMU/*.exe
-/DevTools/QEMU/*.dll
-/DevTools/NASM/*.exe
+# Bundled third-party binaries are not committed; use tools/vendor/README.md.
+/tools/vendor/QEMU/*.exe
+/tools/vendor/QEMU/*.dll
+/tools/vendor/NASM/*.exe
 
 # VMware runtime state.
 /virtualMachine/
-/DevTools/QEMU/
-/DevTools/NASM/*.exe
+/tools/vendor/QEMU/
+/tools/vendor/NASM/*.exe

@@ -21,30 +21,31 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-HEAD = ROOT / "head"
-MODULE = ROOT / "source" / "module"
+HEAD = ROOT / "include"
+MODULE = ROOT / "src" / "module"
 COMMON_MODULE = MODULE
 AMD64_MODULE = MODULE / "AMD64"
 AARCH64_MODULE = MODULE / "AArch64"
-BOOT = ROOT / "source" / "boot"
+BOOT = ROOT / "src" / "boot"
 BIOS_BOOT = BOOT / "BIOS"
 UEFI_BOOT = BOOT / "UEFI"
 AARCH64_BOOT = BOOT / "AArch64"
 BUILD = ROOT / "build"
 OBJ = BUILD / "obj"
 BOOT_OUT = BUILD / "boot"
-BINARY = ROOT / "binary" / "BIOS"
+DIST = ROOT / "dist"
+BINARY = DIST / "BIOS"
 IMAGE = BINARY / "CuKernel.img"
 ELF = BINARY / "CuKernel.elf"
 MAP = BINARY / "CuKernel.map"
 UEFI_BUILD = BUILD / "uefi"
-UEFI_BINARY = ROOT / "binary" / "UEFI"
+UEFI_BINARY = DIST / "UEFI"
 UEFI_APP = UEFI_BINARY / "BOOTX64.EFI"
 ESP_IMAGE = UEFI_BUILD / "esp.img"
 ESP_SUPER_IMAGE = UEFI_BUILD / "esp-eltorito.img"
 ESP_COPY = UEFI_BINARY / "CuKernel-esp.img"
-ISO_BIOS = ROOT / "binary" / "ISO" / "BIOS" / "CuKernel.iso"
-ISO_UEFI = ROOT / "binary" / "ISO" / "UEFI" / "CuKernel.iso"
+ISO_BIOS = DIST / "ISO" / "BIOS" / "CuKernel.iso"
+ISO_UEFI = DIST / "ISO" / "UEFI" / "CuKernel.iso"
 DATA_IMAGE = BUILD / "data.img"
 DATA_IMAGE_BYTES = 64 * 1024 * 1024
 
@@ -54,7 +55,7 @@ MODULES_OUT = BUILD / "modules"
 MODULE_BUNDLE = BUILD / "module_bundle.bin"
 MODULE_BUNDLE_ASM = BUILD / "module_bundle.asm"
 
-AARCH64_BINARY = ROOT / "binary" / "AArch64"
+AARCH64_BINARY = DIST / "AArch64"
 AARCH64_ELF = AARCH64_BINARY / "CuKernel.elf"
 AARCH64_MAP = AARCH64_BINARY / "CuKernel.map"
 AARCH64_IMAGE = AARCH64_BINARY / "CuKernel.img"
@@ -65,6 +66,8 @@ COMMON_SOURCES = (
     "memory.cpp",
     "fat32.cpp",
     "file.cpp",
+    "fileio.cpp",
+    "setting.cpp",
     "cuformat.cpp",
     "thread.cpp",
     "net.cpp",
@@ -268,7 +271,7 @@ def locate(env_name: str, executable: str, candidates: list[Path]) -> Path:
 
     raise SystemExit(
         f"required tool not found: {executable}\n"
-        f"install it under DevTools or put it on PATH, or set {env_name}"
+        f"install it under tools/vendor or put it on PATH, or set {env_name}"
     )
 
 
@@ -279,7 +282,7 @@ def tools() -> dict[str, Path]:
             "NASM",
             "nasm",
             [
-                ROOT / "DevTools" / "NASM" / "nasm.exe",
+                ROOT / "tools" / "vendor" / "NASM" / "nasm.exe",
                 Path(r"F:\Program Files\nasm\nasm.exe"),
             ],
         ),
@@ -300,9 +303,9 @@ def find_qemu() -> Path | None:
         return path if path.exists() else None
 
     candidates = [
-        ROOT / "DevTools" / "QEMU" / "qemu-system-x86_64.exe",
-        ROOT / "DevTools" / "qemu" / "qemu-system-x86_64.exe",
-        ROOT / "DevTools" / "QEMU" / "qemu-system-x86_64w.exe",
+        ROOT / "tools" / "vendor" / "QEMU" / "qemu-system-x86_64.exe",
+        ROOT / "tools" / "vendor" / "qemu" / "qemu-system-x86_64.exe",
+        ROOT / "tools" / "vendor" / "QEMU" / "qemu-system-x86_64w.exe",
     ]
     for candidate in candidates:
         if candidate.exists():
@@ -321,9 +324,9 @@ def find_qemu_aarch64() -> Path | None:
         return path if path.exists() else None
 
     candidates = [
-        ROOT / "DevTools" / "QEMU" / "qemu-aarch64" / "qemu-system-aarch64.exe",
-        ROOT / "DevTools" / "QEMU" / "qemu-system-aarch64.exe",
-        ROOT / "DevTools" / "qemu-aarch64" / "qemu-system-aarch64.exe",
+        ROOT / "tools" / "vendor" / "QEMU" / "qemu-aarch64" / "qemu-system-aarch64.exe",
+        ROOT / "tools" / "vendor" / "QEMU" / "qemu-system-aarch64.exe",
+        ROOT / "tools" / "vendor" / "qemu-aarch64" / "qemu-system-aarch64.exe",
         Path(r"C:\Program Files\qemu\qemu-system-aarch64.exe"),
         Path(r"C:\Program Files (x86)\qemu\qemu-system-aarch64.exe"),
     ]
@@ -371,7 +374,7 @@ def prepare_directories(architecture: str) -> None:
     prepare_data_disk()
 
 
-def build_module_bundle(modules_path: Path) -> Path:
+def build_module_bundle(modules_path: Path, architecture: str = "amd64") -> Path:
     """Build the standard modules and pack them into the embedded CuMB."""
     module_build = modules_path / "tools" / "build.py"
     if not module_build.exists():
@@ -382,7 +385,7 @@ def build_module_bundle(modules_path: Path) -> Path:
         str(module_build),
         "--kernel", str(ROOT),
         "--out", str(MODULES_OUT),
-        "--arch", "amd64",
+        "--arch", architecture,
         "--cutool", str(CUTOOL),
     ])
     manifest = MODULES_OUT / "bundle.json"
@@ -398,25 +401,40 @@ def build_module_bundle(modules_path: Path) -> Path:
     return MODULE_BUNDLE
 
 
-def assemble_bundle(nasm: Path) -> Path:
+def assemble_bundle(tool_paths: dict[str, Path], architecture: str) -> Path:
     """Embed the CuMB blob into a read-only ELF section."""
     bundle_text = str(MODULE_BUNDLE).replace("\\", "/")
+    if architecture == "aarch64":
+        source = BUILD / "module_bundle.S"
+        source.write_text(
+            '    .section .rodata.module_bundle,"a"' + chr(10) +
+            "    .global cu_module_bundle_start" + chr(10) +
+            "    .global cu_module_bundle_end" + chr(10) +
+            "cu_module_bundle_start:" + chr(10) +
+            f'    .incbin "{bundle_text}"' + chr(10) +
+            "cu_module_bundle_end:" + chr(10),
+            encoding="utf-8",
+        )
+        target = OBJ / "module_bundle.S.o"
+        log("CC module_bundle.S")
+        run([str(tool_paths["cxx"]), *AARCH64_CPPFLAGS, "-c", str(source),
+             "-o", str(target)])
+        return target
     MODULE_BUNDLE_ASM.write_text(
-        "BITS 64\n"
-        "section .rodata.module_bundle align=16\n"
-        "global cu_module_bundle_start\n"
-        "global cu_module_bundle_end\n"
-        "cu_module_bundle_start:\n"
-        f'incbin "{bundle_text}"\n'
-        "cu_module_bundle_end:\n",
+        "BITS 64" + chr(10) +
+        "section .rodata.module_bundle align=16" + chr(10) +
+        "global cu_module_bundle_start" + chr(10) +
+        "global cu_module_bundle_end" + chr(10) +
+        "cu_module_bundle_start:" + chr(10) +
+        f'incbin "{bundle_text}"' + chr(10) +
+        "cu_module_bundle_end:" + chr(10),
         encoding="utf-8",
     )
     target = OBJ / "module_bundle.asm.o"
     log("ASM module_bundle.asm")
-    run([str(nasm), "-f", "elf64", "-Ox", str(MODULE_BUNDLE_ASM),
+    run([str(tool_paths["nasm"]), "-f", "elf64", "-Ox", str(MODULE_BUNDLE_ASM),
          "-o", str(target)])
     return target
-
 
 def compile_sources(
     cxx: Path,
@@ -1154,9 +1172,11 @@ def build(architecture: str = "amd64",
     prepare_directories(architecture)
 
     bundle_objects: list[Path] = []
-    if architecture == "amd64" and modules_path is not None:
-        build_module_bundle(modules_path)
-        bundle_objects.append(assemble_bundle(tool_paths["nasm"]))
+    if modules_path is not None:
+        build_module_bundle(modules_path, architecture)
+    else:
+        MODULE_BUNDLE.write_bytes(b"")
+    bundle_objects.append(assemble_bundle(tool_paths, architecture))
 
     cpp_objects = compile_kernel(tool_paths["cxx"], architecture)
     asm_objects = assemble_module(
@@ -1238,7 +1258,7 @@ def qemu_command(
 def run_qemu() -> int:
     qemu = find_qemu()
     if qemu is None:
-        print("QEMU was not found. Expected it in DevTools/QEMU or on PATH.")
+        print("QEMU was not found. Expected it in tools/vendor/QEMU or on PATH.")
         return 1
     debug_log = BUILD / "debug-bios-run.log"
     print(f"[qemu] {qemu} (debug log: {debug_log})")
@@ -1283,15 +1303,18 @@ PROMPT = b"CuShell ready"
 IDLE = b"[idle]"
 
 BIOS_REQUIREMENTS = [
-    "CuKernel 0.3.0",
+    "CuKernel 1.1.0",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
     "table frames :",
     "kernel virtual: 0xffffffff80100000 -> 0x100000",
-    "cu.hello 0.1.0 slot=0",
+    "[ok] modules: 20",
+    "cu.log 1.1.0 slot=0",
     "cu.memory 0.1.0 slot=1",
+    "cu.test 1.1.0 slot=18",
+    "cu.hello 0.1.0 slot=19",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1323,13 +1346,16 @@ AHCI_REQUIREMENTS = BIOS_REQUIREMENTS + [
 UEFI_REQUIREMENTS = [
     "CuKernel UEFI loader",
     "framebuffer:",
-    "CuKernel 0.3.0",
+    "CuKernel 1.1.0",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
-    "cu.hello 0.1.0 slot=0",
+    "[ok] modules: 20",
+    "cu.log 1.1.0 slot=0",
     "cu.memory 0.1.0 slot=1",
+    "cu.test 1.1.0 slot=18",
+    "cu.hello 0.1.0 slot=19",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1578,7 +1604,7 @@ def ahci_qemu_command(
 def test_ahci() -> int:
     qemu = find_qemu()
     if qemu is None:
-        print("QEMU was not found. Expected it in DevTools/QEMU or on PATH.")
+        print("QEMU was not found. Expected it in tools/vendor/QEMU or on PATH.")
         return 1
     print(f"[qemu] {qemu} (AHCI)")
     debug_log = BUILD / "debug-ahci.log"
@@ -1596,7 +1622,7 @@ def test_ahci() -> int:
 def test_qemu() -> int:
     qemu = find_qemu()
     if qemu is None:
-        print("QEMU was not found. Expected it in DevTools/QEMU or on PATH.")
+        print("QEMU was not found. Expected it in tools/vendor/QEMU or on PATH.")
         return 1
     print(f"[qemu] {qemu}")
     debug_log = BUILD / "debug-bios-raw.log"
@@ -1614,7 +1640,7 @@ def test_qemu() -> int:
 def test_reload_qemu() -> int:
     qemu = find_qemu()
     if qemu is None:
-        print("QEMU was not found. Expected it in DevTools/QEMU or on PATH.")
+        print("QEMU was not found. Expected it in tools/vendor/QEMU or on PATH.")
         return 1
     print(f"[qemu] {qemu} (hot reload)")
     debug_log = BUILD / "debug-reload.log"
@@ -1667,7 +1693,7 @@ def test_reload_aarch64() -> int:
 def test_bios_iso() -> int:
     qemu = find_qemu()
     if qemu is None:
-        print("QEMU was not found. Expected it in DevTools/QEMU or on PATH.")
+        print("QEMU was not found. Expected it in tools/vendor/QEMU or on PATH.")
         return 1
     print(f"[qemu] {qemu} (BIOS ISO)")
     debug_log = BUILD / "debug-bios-iso.log"
@@ -1688,12 +1714,12 @@ def find_uefi_firmware() -> tuple[Path, Path] | None:
     code = (
         Path(code_override)
         if code_override
-        else ROOT / "DevTools" / "QEMU" / "share" / "edk2-x86_64-code.fd"
+        else ROOT / "tools" / "vendor" / "QEMU" / "share" / "edk2-x86_64-code.fd"
     )
     variables = (
         Path(vars_override)
         if vars_override
-        else ROOT / "DevTools" / "QEMU" / "share" / "edk2-i386-vars.fd"
+        else ROOT / "tools" / "vendor" / "QEMU" / "share" / "edk2-i386-vars.fd"
     )
     if code.exists() and variables.exists():
         return code, variables
@@ -1762,8 +1788,8 @@ def run_uefi_qemu() -> int:
     if qemu is None or firmware is None:
         print(
             "QEMU or EDK2 firmware was not found. Expected "
-            "DevTools/QEMU/qemu-system-x86_64.exe and "
-            "DevTools/QEMU/share/edk2-x86_64-code.fd."
+            "tools/vendor/QEMU/qemu-system-x86_64.exe and "
+            "tools/vendor/QEMU/share/edk2-x86_64-code.fd."
         )
         return 1
     code, vars_template = firmware
@@ -1785,8 +1811,8 @@ def uefi_smoke_test(use_iso: bool) -> int:
     if qemu is None or firmware is None:
         print(
             "QEMU or EDK2 firmware was not found. Expected "
-            "DevTools/QEMU/qemu-system-x86_64.exe and "
-            "DevTools/QEMU/share/edk2-x86_64-code.fd."
+            "tools/vendor/QEMU/qemu-system-x86_64.exe and "
+            "tools/vendor/QEMU/share/edk2-x86_64-code.fd."
         )
         return 1
 
@@ -1823,7 +1849,7 @@ def test_uefi_iso() -> int:
 
 
 AARCH64_REQUIREMENTS = [
-    "CuKernel 0.3.0",
+    "CuKernel 1.1.0",
     "64-bit AArch64 kernel",
     "exception vectors",
     "Interrupts enabled",
@@ -1980,6 +2006,10 @@ def main() -> int:
         default=None,
         help="CuKernel-Standard-Modules repository (default: sibling repo)",
     )
+    parser.add_argument(
+        "--no-modules", action="store_true",
+        help="build the kernel without the embedded standard-module bundle",
+    )
     parser.add_argument("--clean", action="store_true", help="remove build products")
     parser.add_argument(
         "--build-only", action="store_true", help="only build (the default)"
@@ -1991,7 +2021,9 @@ def main() -> int:
         return 0
 
     modules_path = arguments.modules
-    if modules_path is None:
+    if arguments.no_modules:
+        modules_path = None
+    elif modules_path is None:
         candidate = ROOT.parent / "CuKernel-Standard-Modules"
         if candidate.exists():
             modules_path = candidate

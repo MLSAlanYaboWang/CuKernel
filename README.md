@@ -17,6 +17,46 @@ bootable ISO images for each. The AArch64 kernel is written for
 `aarch64-unknown-none-elf`. The build emits a Linux-style Image that QEMU
 boots with the device tree pointer in `x0`, plus an ELF for symbols and maps.
 
+## Beta 1.1.0 — CooperOS MVP
+
+Beta 1.1.0 adds the host and guest tools the distribution needs:
+
+- **CuSh** scripts (`.cush`) with variables, conditions, `call`, `exit`, and
+  `AutoRun.cush` execution when `AutoRun=True` in `settings.cfg`.
+- **CuCm** command modules (`.cucm`): MXA archives with `description`,
+  `x86_64/<name>.bin`, and `aarch64/<name>.bin`.  The shell resolves them
+  from the current directory, `/system/commands`, and installed applications,
+  and enters the arch payload through the CuEx/PoEx loader.
+- **CuPk** packages (`.cupk`) and the `cuco` toolkit: build, inspect, verify,
+  dependency resolution, install/remove into `software/application`, plus
+  CuIc icon archives and `.zip`/`.mxa` packing.
+- **CuFS v1**: a native 4 KiB-block filesystem with a formatter, checker,
+  host reader/writer, and a kernel mount path planned for the disk installer.
+- **CuEx arch/sys fields**: CuMagic bytes 44..47 carry target architecture
+  and system ABI; the loader rejects mismatches before mapping.
+- **Native file syscalls**: `open/read/write/close/seek/stat/list/mkdir/
+  unlink/getcwd/chdir/rename/truncate` on `int 0x80`, in addition to
+  `exit/write/ticks/sleep`.
+- **AArch64 module loading**: the common CuKM/CuMB loader is now ported to
+  AArch64 (bundle embedding, descriptor checks, slot mapping); user mode and
+  AArch64 CuKM emission remain follow-up work.
+- **Standard module set**: 19 release services in slots 0..18 plus the
+  optional `cu.hello` probe; see `docs/MODULE_SET.md`.
+
+The repository root is standardized: `include/` (headers), `src/` (kernel),
+`sdk/`, `tests/`, `tools/` (`cutool`, `popack`, `cuco`, `binarycast`, `cufs`,
+`linker`, `mxa`, vendored `vendor/`), `docs/` (specifications), `dist/`
+(outputs), and `build/` (intermediates).  The full plan is in
+[`docs/BETA-1.1.0.md`](docs/BETA-1.1.0.md).
+
+```sh
+python build.py --modules ..\CuKernel-Standard-Modules --test
+python build.py --arch aarch64 --test
+python -m unittest discover -s tools/cuco/tests -v
+python tools/cufs/selftest.py
+python tools/binarycast/selftest.py
+```
+
 ## Beta v1 modularization (0.3.0B)
 
 Beta v1 splits the project into three sibling Git repositories:
@@ -33,7 +73,7 @@ AMD64 modules load from the embedded CuMB bundle into 8 MiB slots at
 `0xFFFFFFFFD0000000`. The bundle, CuKM headers and members are SHA-256
 checked; segments are mapped RX/R/RW/NX and W+X images are rejected. The
 SDK C ABI is documented in [`docs/MODULE_ABI.md`](docs/MODULE_ABI.md) and the
-fixed-base profile in [`other/CuFormats/SPEC.md`](other/CuFormats/SPEC.md).
+fixed-base profile in [`docs/formats/SPEC.md`](docs/formats/SPEC.md).
 
 Current B1 progress:
 
@@ -148,11 +188,12 @@ Stage 2 currently covers the page-table API, the kernel heap, both firmware
 boot paths, block storage, a FAT32/VFAT filesystem, and a minimal CuEx
 user-mode path. The loader rejects PIE images, relocations, imports, and
 dependencies; it maps non-PIE segments at 1 TiB, places the user stack at
-2 TiB, and supports only the `write` and `exit` `int 0x80` syscalls. NX is
-disabled because the kernel's inherited page tables have not been audited for
-bit 63, so writable user pages are still executable; the loader does not create
-a W+X segment. There is no scheduler, threading, APIC/SMP, general syscall
-layer, or user page-fault mapper. The build produces a raw BIOS disk image, a
+2 TiB, and implements the native Cu syscall table (exit, write, open, read,
+close, seek, stat, args, mkdir, unlink, list, getcwd, chdir, ticks, sleep,
+getpid, arch, sys, rename, truncate). NX is disabled because the kernel's
+inherited page tables have not been audited for bit 63, so writable user pages
+are still executable; the loader does not create a W+X segment. There is no
+preemptive user scheduler or user page-fault mapper. The build produces a raw BIOS disk image, a
 BIOS El Torito ISO, a UEFI PE/COFF application with its FAT ESP, a UEFI El
 Torito ISO, and a 64 MiB data disk image at `build/data.img` for the
 filesystem. The AArch64 build produces a Linux-style Image and an ELF with
@@ -176,7 +217,7 @@ symbols.
 
 `build.py` discovers these paths directly and supports environment overrides:
 `CXX`, `LD`, `LLD_LINK`, `OBJCOPY`, `NASM`, `QEMU`, `QEMU_AARCH64`,
-`OVMF_CODE`, and `OVMF_VARS`. See `DevTools/README.md`.
+`OVMF_CODE`, and `OVMF_VARS`. See `tools/vendor/README.md`.
 
 ### Commands
 
@@ -230,25 +271,25 @@ mingw32-make clean
 ### Output
 
 ```text
-binary/BIOS/CuKernel.img         bootable raw BIOS disk image (1.44 MiB)
-binary/BIOS/CuKernel.elf         ELF64 with symbols
-binary/BIOS/CuKernel.map         linker map
-binary/UEFI/BOOTX64.EFI          UEFI PE/COFF application
-binary/UEFI/CuKernel-esp.img     FAT16 EFI System Partition
+dist/BIOS/CuKernel.img         bootable raw BIOS disk image (1.44 MiB)
+dist/BIOS/CuKernel.elf         ELF64 with symbols
+dist/BIOS/CuKernel.map         linker map
+dist/UEFI/BOOTX64.EFI          UEFI PE/COFF application
+dist/UEFI/CuKernel-esp.img     FAT16 EFI System Partition
 build/data.img                   64 MiB data disk for /disk1
-binary/ISO/BIOS/CuKernel.iso     BIOS El Torito ISO
-binary/ISO/UEFI/CuKernel.iso     UEFI El Torito ISO
-binary/AArch64/CuKernel.img      AArch64 Linux-style Image for QEMU -kernel
-binary/AArch64/CuKernel.elf      AArch64 ELF with symbols
-binary/AArch64/CuKernel.map      AArch64 linker map
+dist/ISO/BIOS/CuKernel.iso     BIOS El Torito ISO
+dist/ISO/UEFI/CuKernel.iso     UEFI El Torito ISO
+dist/AArch64/CuKernel.img      AArch64 Linux-style Image for QEMU -kernel
+dist/AArch64/CuKernel.elf      AArch64 ELF with symbols
+dist/AArch64/CuKernel.map      AArch64 linker map
 ```
 
 Boot the raw image manually with:
 
 ```sh
-DevTools/QEMU/qemu-system-x86_64.exe \
+tools/vendor/QEMU/qemu-system-x86_64.exe \
   -machine pc -m 256M \
-  -drive file=binary/BIOS/CuKernel.img,format=raw,if=ide \
+  -drive file=dist/BIOS/CuKernel.img,format=raw,if=ide \
   -drive file=build/data.img,format=raw,if=ide,index=1 \
   -usb -device usb-mouse,id=usbmouse \
   -serial stdio
@@ -257,9 +298,9 @@ DevTools/QEMU/qemu-system-x86_64.exe \
 Boot the BIOS ISO:
 
 ```sh
-DevTools/QEMU/qemu-system-x86_64.exe \
+tools/vendor/QEMU/qemu-system-x86_64.exe \
   -machine pc -m 256M \
-  -cdrom binary/ISO/BIOS/CuKernel.iso -boot order=d \
+  -cdrom dist/ISO/BIOS/CuKernel.iso -boot order=d \
   -drive file=build/data.img,format=raw,if=ide,index=1 \
   -usb -device usb-mouse,id=usbmouse \
   -serial stdio
@@ -268,11 +309,11 @@ DevTools/QEMU/qemu-system-x86_64.exe \
 Boot the UEFI ISO under the bundled EDK2 firmware:
 
 ```sh
-DevTools/QEMU/qemu-system-x86_64.exe \
+tools/vendor/QEMU/qemu-system-x86_64.exe \
   -machine pc -m 256M \
-  -drive if=pflash,format=raw,readonly=on,file=DevTools/QEMU/share/edk2-x86_64-code.fd \
+  -drive if=pflash,format=raw,readonly=on,file=tools/vendor/QEMU/share/edk2-x86_64-code.fd \
   -drive if=pflash,format=raw,file=build/uefi/vars.fd \
-  -cdrom binary/ISO/UEFI/CuKernel.iso -boot order=d \
+  -cdrom dist/ISO/UEFI/CuKernel.iso -boot order=d \
   -drive file=build/data.img,format=raw,if=ide,index=1 \
   -serial stdio
 ```
@@ -280,16 +321,16 @@ DevTools/QEMU/qemu-system-x86_64.exe \
 Boot the AArch64 Image under QEMU virt:
 
 ```sh
-DevTools/QEMU/qemu-aarch64/qemu-system-aarch64.exe \
+tools/vendor/QEMU/qemu-aarch64/qemu-system-aarch64.exe \
   -machine virt,gic-version=2 -cpu cortex-a57 -m 256M \
-  -kernel binary/AArch64/CuKernel.img \
+  -kernel dist/AArch64/CuKernel.img \
   -drive if=none,id=data0,file=build/data.img,format=raw \
   -device virtio-blk-device,drive=data0 \
   -serial stdio -display none
 ```
 
 On Windows, `run-aarch64.bat` wraps this command. It builds
-`binary/AArch64/CuKernel.img` if it is missing, creates a blank
+`dist/AArch64/CuKernel.img` if it is missing, creates a blank
 `build/data.img` if needed, and accepts an optional data image or VMDK:
 
 ```bat
@@ -303,9 +344,9 @@ console.
 `build/data.img` starts blank. At the shell, run `format diskN` to create and
 mount the Nth non-boot disk at `/diskN`; every non-boot disk with a valid
 FAT32 volume is mounted automatically at boot (`/disk1`, `/disk2`, … in probe
-order). Create/populate a disk on the host with `DevTools/fat32_put.py
+order). Create/populate a disk on the host with `tools/images/fat32_put.py
 --format` before booting. For VMware, wrap each raw image with
-`DevTools/make_vmdk.py` and attach the resulting `.vmdk`; the first attached
+`tools/images/make_vmdk.py` and attach the resulting `.vmdk`; the first attached
 data disk is `/disk1`, the second `/disk2`, and so on.
 
 `build/uefi/vars.fd` is a writable copy of `edk2-i386-vars.fd`; `build.py`
@@ -336,7 +377,7 @@ The current tree is **0.2.0A** (alpha, internal testing).
 | 1–64 | stage 2, padded to a fixed 32 KiB slot |
 | 65+ | flat kernel image, padded to 512-byte sectors |
 
-### Stage 1 (`source/boot/BIOS/stage1.asm`)
+### Stage 1 (`src/boot/BIOS/stage1.asm`)
 
 Uses BIOS `INT 13h` extended reads for hard disks (and for the raw image
 path). When the boot drive is a floppy (`DL < 0x80`), as with El Torito floppy
@@ -344,7 +385,7 @@ emulation, it falls back to CHS reads using 1.44 MiB geometry. It loads the
 fixed stage-2 slot into `0x0000:0x8000`, preserves the BIOS boot drive, and
 jumps there.
 
-### Stage 2 (`source/boot/BIOS/stage2.asm`)
+### Stage 2 (`src/boot/BIOS/stage2.asm`)
 
 1. Initializes COM1 for early diagnostics.
 2. Enables and verifies A20.
@@ -369,7 +410,7 @@ verification fails. CHS reads query the drive geometry with `INT 13h AH=08h`
 instead of assuming 1.44 MiB geometry, and a failure prints
 `kernel image read or verification failed` rather than hanging.
 
-### UEFI loader (`source/boot/UEFI/loader.cpp`)
+### UEFI loader (`src/boot/UEFI/loader.cpp`)
 
 The UEFI path is a freestanding PE/COFF application built for
 `x86_64-unknown-windows` and linked with `lld-link`. It embeds the flat kernel
@@ -399,14 +440,14 @@ uses 1.44 MiB floppy emulation; the stages switch to CHS reads for floppy drive
 numbers and query the firmware geometry, so a different emulated geometry still
 loads the kernel correctly.
 
-### AArch64 boot path (`source/module/AArch64/entry.S`)
+### AArch64 boot path (`src/module/AArch64/entry.S`)
 
 QEMU loads the Linux-style Image at `0x40080000`, jumps to the kernel text at
 the header's `text_offset` (`0x40100000`), and passes the flattened device
 tree in `x0`. The entry stub saves that pointer, clears `.bss`, installs a
 32 KiB stack, and calls `aarch64_early_main`.
 
-`aarch64_early_main` (`source/module/AArch64/boot.cpp`) builds a four-level
+`aarch64_early_main` (`src/module/AArch64/boot.cpp`) builds a four-level
 table whose level-1 entries map the first 4 GiB: the `0`–`1 GiB` peripheral
 window is device memory and the remaining blocks are normal memory. It
 programs `MAIR_EL1`, `TCR_EL1`, `TTBR0_EL1`, and `SCTLR_EL1`, points
@@ -419,10 +460,10 @@ the top-half heap window, and runs the same mapping, splitting, and unloading
 self-test shape as the AMD64 port. The ELF is linked at its physical address,
 so execution continues from the identity map after the tables are replaced.
 
-### Kernel entry (`source/module/AMD64/entry.asm`)
+### Kernel entry (`src/module/AMD64/entry.asm`)
 
 The entry stub installs a 32 KiB stack, zeroes `.bss`, forwards the `BootInfo`
-pointer, and calls `kernel_main`. `source/boot/linker.ld` places the loaded
+pointer, and calls `kernel_main`. `src/boot/linker.ld` places the loaded
 image at virtual `0xFFFFFFFF80100000` with LMA `0x00100000`.
 
 ### Low-memory map used by the BIOS path
@@ -454,43 +495,43 @@ instructions by hierarchy.
 
 ## Kernel interfaces
 
-Public declarations are under `head/`; implementations are under
-`source/module/`. Architecture-selected headers live in `head/AMD64` and
-`head/AArch64`; the build adds the matching directory to the include path.
+Public declarations are under `include/`; implementations are under
+`src/module/`. Architecture-selected headers live in `include/AMD64` and
+`include/AArch64`; the build adds the matching directory to the include path.
 Portable implementations (`lib.cpp`, `memory.cpp`, `heap.cpp`, `fat32.cpp`,
 `file.cpp`, and `shell.cpp`) are shared, while architecture-specific modules
-live in `source/module/AMD64` and `source/module/AArch64`.
+live in `src/module/AMD64` and `src/module/AArch64`.
 
 AMD64 headers:
 
-- `head/AMD64/types.hpp` — fixed-width types, address constants
-- `head/AMD64/bootinfo.hpp` — loader/kernel ABI and E820 types
-- `head/AMD64/gdt.hpp` — selectors and descriptor-table entry points
-- `head/AMD64/idt.hpp` — IDT API
-- `head/AMD64/interrupts.hpp` — `InterruptFrame`, vector constants, names
-- `head/AMD64/pic.hpp`, `pit.hpp`, `keyboard.hpp`, `mouse.hpp`, `serial.hpp`
-- `head/AMD64/hid.hpp` — shared HID report-descriptor parser and mouse layout
-- `head/AMD64/usb.hpp` — USB mouse dispatch and HID report type
-- `head/AMD64/xhci.hpp` — xHCI controller and HID mouse polling
-- `head/AMD64/console.hpp` — framebuffer/VGA console and formatting API
-- `head/AMD64/framebuffer.hpp` — pixel, rectangle, line, and glyph primitives
-- `head/AMD64/gui.hpp` — desktop entry point and availability check
-- `head/AMD64/memory.hpp` — frame allocator and firmware-map access
-- `head/AMD64/vmm.hpp` — kernel page tables and mapping API
-- `head/AMD64/heap.hpp` — kernel heap and statistics
-- `head/AMD64/block.hpp` — IDE/AHCI block devices and sector I/O
-- `head/AMD64/fat32.hpp` — FAT32/VFAT format, mount, path, read, and write
+- `include/AMD64/types.hpp` — fixed-width types, address constants
+- `include/AMD64/bootinfo.hpp` — loader/kernel ABI and E820 types
+- `include/AMD64/gdt.hpp` — selectors and descriptor-table entry points
+- `include/AMD64/idt.hpp` — IDT API
+- `include/AMD64/interrupts.hpp` — `InterruptFrame`, vector constants, names
+- `include/AMD64/pic.hpp`, `pit.hpp`, `keyboard.hpp`, `mouse.hpp`, `serial.hpp`
+- `include/AMD64/hid.hpp` — shared HID report-descriptor parser and mouse layout
+- `include/AMD64/usb.hpp` — USB mouse dispatch and HID report type
+- `include/AMD64/xhci.hpp` — xHCI controller and HID mouse polling
+- `include/AMD64/console.hpp` — framebuffer/VGA console and formatting API
+- `include/AMD64/framebuffer.hpp` — pixel, rectangle, line, and glyph primitives
+- `include/AMD64/gui.hpp` — desktop entry point and availability check
+- `include/AMD64/memory.hpp` — frame allocator and firmware-map access
+- `include/AMD64/vmm.hpp` — kernel page tables and mapping API
+- `include/AMD64/heap.hpp` — kernel heap and statistics
+- `include/AMD64/block.hpp` — IDE/AHCI block devices and sector I/O
+- `include/AMD64/fat32.hpp` — FAT32/VFAT format, mount, path, read, and write
   operations
-- `head/AMD64/file.hpp` — kernel file handle backed by FAT32
-- `head/AMD64/panic.hpp` — fatal diagnostics
-- `head/AMD64/shell.hpp` — interactive shell
-- `head/version.hpp` — version and build-stage macros, shared by both targets
+- `include/AMD64/file.hpp` — kernel file handle backed by FAT32
+- `include/AMD64/panic.hpp` — fatal diagnostics
+- `include/AMD64/shell.hpp` — interactive shell
+- `include/version.hpp` — version and build-stage macros, shared by both targets
 
 AArch64 headers mirror the shared interfaces (`types.hpp`, `bootinfo.hpp`,
 `cpu.hpp`, `console.hpp`, `serial.hpp`, `memory.hpp`, `vmm.hpp`, `heap.hpp`,
 `block.hpp`, `fat32.hpp`, `file.hpp`, `shell.hpp`, `gui.hpp`, `panic.hpp`) and
 add `dtb.hpp`, `gic.hpp`, and `exceptions.hpp`. The AArch64 `gui.hpp` is a stub
-that reports the desktop as unavailable. `head/timer.hpp` is the
+that reports the desktop as unavailable. `include/timer.hpp` is the
 architecture-neutral timer API.
 
 The loader ABI is an 80-byte packed version-2 `cu::BootInfo` with the `"CuK1"`
@@ -502,7 +543,7 @@ it and marks its own BootInfo and page-table ranges reserved.
 
 ## Virtual memory
 
-`source/module/AMD64/vmm.cpp` takes ownership of address translation after
+`src/module/AMD64/vmm.cpp` takes ownership of address translation after
 `memory::initialize()`:
 
 1. Allocates a fresh PML4, PDPTs, and page directories from the frame
@@ -520,7 +561,7 @@ it and marks its own BootInfo and page-table ranges reserved.
    read/write, unmap, and reclaim the temporary tables. Initialization fails,
    and `kernel_main` panics, if any step does not hold.
 
-`head/AMD64/vmm.hpp` exposes `map_page`, `map_huge_page`, `map_range`,
+`include/AMD64/vmm.hpp` exposes `map_page`, `map_huge_page`, `map_range`,
 `unmap_page`, `unmap_range`, `translate`, `is_mapped`, `pml4_frame`, and
 `table_frames`.
 
@@ -538,7 +579,7 @@ work.
 
 ### AArch64 translation tables
 
-`source/module/AArch64/vmm.cpp` implements the same mapping API over AArch64
+`src/module/AArch64/vmm.cpp` implements the same mapping API over AArch64
 stage-1 tables with a 4 KiB granule and 48-bit virtual addresses. TTBR0 holds
 the identity map and TTBR1 holds the top-half window used by the heap. The
 implementation allocates intermediate tables from the frame allocator, splits
@@ -551,7 +592,7 @@ failure is fatal during boot.
 
 ## Kernel heap
 
-`source/module/heap.cpp` provides the kernel heap. It reserves a 64 MiB
+`src/module/heap.cpp` provides the kernel heap. It reserves a 64 MiB
 virtual window at `0xFFFFFFFFC0400000`, maps 64 KiB growth chunks from the
 frame allocator on demand, and serves allocations from an address-ordered free
 list using first-fit splitting and adjacent-block coalescing. Allocations are
@@ -640,7 +681,7 @@ mouse. The current BIOS/UEFI VMX files use `usb.present = "TRUE"` and the
 mouse on an EHCI-only host controller does not provide a path (EHCI is not
 implemented).
 
-### UHCI (`source/module/AMD64/usb.cpp`)
+### UHCI (`src/module/AMD64/usb.cpp`)
 
 It scans PCI for base class `0x0C`, subclass `0x03`, and programming interface
 `0x00`, enables I/O and bus-master access, and uses BAR4 as the register block.
@@ -674,7 +715,7 @@ It scans PCI for base class `0x0C`, subclass `0x03`, and programming interface
 - Report-protocol parsing covers VMware's virtual mouse (absolute, 16
   buttons) and QEMU's `usb-tablet`; boot mice in either protocol also work.
 
-### xHCI (`source/module/AMD64/xhci.cpp`)
+### xHCI (`src/module/AMD64/xhci.cpp`)
 
 It scans for base class `0x0C`, subclass `0x03`, programming interface `0x30`,
 and maps BAR0 (32- or 64-bit memory BAR) identity-style with caching disabled,
@@ -701,7 +742,7 @@ map.
 
 EHCI is not implemented. A machine whose only USB controller is EHCI and that
 does not expose a UHCI or xHCI function keeps using PS/2 or shows no pointer.
-Both controller backends share `head/AMD64/hid.hpp`, so boot/relative mice and
+Both controller backends share `include/AMD64/hid.hpp`, so boot/relative mice and
 absolute report-protocol devices (VMware's virtual mouse, QEMU's `usb-tablet`)
 work on either UHCI or xHCI.
 
@@ -976,8 +1017,8 @@ path, so the source file is stable while it is staged.
   under QEMU virt; the reloaded kernel reparses the device tree and republishes
   the same usable/reserved map before the shell returns.
 - A reload from a mounted volume was exercised on both targets by injecting
-  `binary/AArch64/CuKernel.img` and the AMD64 flat image into a FAT32 data
-  image with `DevTools/fat32_put.py` and issuing
+  `dist/AArch64/CuKernel.img` and the AMD64 flat image into a FAT32 data
+  image with `tools/images/fat32_put.py` and issuing
   `ReloadKernel /disk1/CuKernel.img` / `ReloadKernel /disk1/CuKernel.bin`.
   The AArch64 path skipped the Linux Image header and copied only the payload;
   a raw `llvm-objcopy -O binary` payload without that header also reloaded
@@ -1037,7 +1078,7 @@ row 5: L = long mode, C = copy verified, J = about to jump,
 For manual QEMU runs, add the sink yourself:
 
 ```sh
-DevTools/QEMU/qemu-system-x86_64.exe ... \
+tools/vendor/QEMU/qemu-system-x86_64.exe ... \
   -debugcon file:build/debug.log -serial stdio
 ```
 
@@ -1052,40 +1093,41 @@ visible in a screenshot even when serial output is not configured.
 ## Binary formats
 
 The CuEx, CuDL, CuSL, and CuKM formats are specified in
-[`other/CuFormats/SPEC.md`](other/CuFormats/SPEC.md). They share one fixed
+[`docs/formats/SPEC.md`](docs/formats/SPEC.md). They share one fixed
 CuPack container: a 256-byte header, a sorted table of contents, a UTF-8
 string table, and named members such as `import.tab`, `binary/binary.tab`,
 and `resource/resource.tab`. The earlier MXA-based container draft is kept
-in `other/CuFormats/MXA-DRAFT.md` as a transport reference.
+in `docs/formats/MXA-DRAFT.md` as a transport reference.
 
 The first host tool for the MXA profile lives in
-[`DevTools/CuLinker`](DevTools/CuLinker/README.md). It links ELF64 `ET_REL`
+[`tools/linker`](tools/linker/README.md). It links ELF64 `ET_REL`
 objects into an MXA-packaged **CuEx** whose segments are members named
 `seg/<n>`, alongside `root/magic`, `root/manifest`, and `root/strings`. It
 supports static non-PIE linking and a limited PIE mode, reopens and validates
 its own output with `MxaReader`, and can also unfold the member tree:
 
 ```sh
-python DevTools/CuLinker/culinker.py obj/ -o CuEx/app.cuex --entry _start
+python tools/linker/culinker.py obj/ -o CuEx/app.cuex --entry _start
 ```
 
 CuEx is implemented at the writer/linker level and by a minimal kernel-side
-reader/loader. CuDL, CuSL, and CuKM writers and readers have not been
-implemented yet.
+reader/loader. `tools/binarycast` converts ELF/PE/ar inputs to CuEx, CuDL and
+CuSL, and `tools/cutool` / `tools/popack` write CuKM/CuMB and PoEx/PoDL. CuDL
+imports are recorded but not bound; PIE/relocation support remains limited.
 
-`DevTools/fat32_put.py` creates a FAT32 data image (using the same MBR/FAT
+`tools/images/fat32_put.py` creates a FAT32 data image (using the same MBR/FAT
 layout as `fat32::format`) and injects CuEx files into it. Each attached data
 image is mounted at `/disk1`, `/disk2`, … in probe order:
 
 ```sh
-python DevTools/fat32_put.py --format build/data.img CuExTest/Cpp/build/main.cuex
+python tools/images/fat32_put.py --format build/data.img tests/cuex/Cpp/build/main.cuex
 ```
 
 VMware does not accept a bare `.img`; wrap it as a VMDK and attach
 `build/data.vmdk` instead:
 
 ```sh
-python DevTools/make_vmdk.py build/data.img
+python tools/images/make_vmdk.py build/data.img
 ```
 
 Boot with `build/data.img` (or its VMDK) as a data disk and run the image.
@@ -1101,13 +1143,13 @@ run: program exited with code 91
 
 The current loader is deliberately narrow: it accepts non-PIE CuEx images with
 no relocations, imports, or dependencies; maps segments at the linker base
-(1 TiB for the example) and the stack at 2 TiB; and implements only the `write`
-and `exit` `int 0x80` calls. NX is disabled until the inherited kernel page
+(1 TiB for the example) and the stack at 2 TiB; and implements the native
+file/console syscall table described in `sdk/include/cu/syscall.h`. NX is disabled until the inherited kernel page
 tables are audited for bit 63; the loader still never creates a W+X segment.
 The kernel-side MXA reader checks container bounds, offsets, and raw block
 lengths, but it does not verify the SHA-256 digests yet. See
-[`DevTools/CuLinker/README.md`](DevTools/CuLinker/README.md) for the host
-side and the example under `CuExTest/Cpp/`.
+[`tools/linker/README.md`](tools/linker/README.md) for the host
+side and the example under `tests/cuex/Cpp/`.
 
 ## Next stage
 
@@ -1115,7 +1157,7 @@ side and the example under `CuExTest/Cpp/`.
    demand-mapped user pages, an initial stack with `argc`/`argv`/`envp`, and
    teardown after a user fault.
 2. Enable NX after auditing the inherited page tables; add CuEx relocations,
-   PIE images, CuDL import/dependency resolution, and a broader syscall table.
+   PIE images, and CuDL import/dependency binding.
 3. Add kernel threads and a preemptive scheduler; then user-level processes and
    threads.
 4. Add APIC/IOAPIC, SMP startup, per-CPU state, and locking; then multicore

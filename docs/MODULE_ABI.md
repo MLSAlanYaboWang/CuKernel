@@ -50,7 +50,7 @@ checked on API entry and service lookup.
 ## Fixed slots
 
 - AMD64: base `0xFFFFFFFFD0000000`, 32 slots of 8 MiB.
-- AArch64: a separate 48-bit window defined by `head/AArch64/module.hpp`
+- AArch64: a separate 48-bit window defined by `include/module.hpp`
   (loader arrives in B1).
 - CuKM v1 is non-PIE with no relocations.  Segments must fit in one slot;
   the loader rejects out-of-slot and W+X images.
@@ -71,3 +71,26 @@ and matched by module name, module build id, and ABI.  Beta v1 restores user
 process active state (A), kernel threads at registered safe points (B), and
 same-layout virtual memory/register state (C); arbitrary kernel stacks across
 different layouts (D) are not a release guarantee.
+
+
+## Beta 1.1.0 API additions
+
+`CuKernelApi` is append-only.  Consumers check `struct_size` and
+`abi_minor` before reading a late field.
+
+- `console_write`, `console_put`, `console_columns`, `console_rows`
+- `power_reboot`, `power_halt`
+- `setting_get`, `setting_set` (persistent `/system/settings.cfg`)
+- `fs_read`, `fs_write` (whole-file helpers; flags 0=truncate, 1=append)
+- `module_count`, `module_name`, `service_count`, `service_name`
+
+The CuEx `CuMagic` header now carries `arch` at bytes 44..45 and `sys` at
+bytes 46..47 (plus a reserved 32-bit word at 48).  `arch`: 0 any, 1 x86_64,
+2 aarch64.  `sys`: 0 any, 1 native Cu, 2 POSIX, 3 NT.  A loader rejects an
+image whose arch or sys it cannot execute; zero is accepted as legacy and
+treated as native/current-arch.
+
+AArch64 loads the same CuMB/CuKM bundle from `sdk/ld/module-aarch64.ld`
+images; `cu.memory` remains AMD64-only until the AArch64 heap service is
+bound, so the AArch64 bundle has 18 release modules plus the optional
+`cu.hello` probe.

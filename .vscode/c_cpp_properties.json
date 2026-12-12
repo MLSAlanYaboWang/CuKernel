@@ -3,7 +3,7 @@
 		{
 			"name": "CuKernel AMD64",
 			"includePath": [
-				"${workspaceFolder}/head/AMD64",
+				"${workspaceFolder}/include/AMD64",
 				"${workspaceFolder}/head",
 				"${workspaceFolder}/source"
 			],
@@ -26,7 +26,7 @@
 		{
 			"name": "CuKernel AArch64",
 			"includePath": [
-				"${workspaceFolder}/head/AArch64",
+				"${workspaceFolder}/include/AArch64",
 				"${workspaceFolder}/head",
 				"${workspaceFolder}/source"
 			],

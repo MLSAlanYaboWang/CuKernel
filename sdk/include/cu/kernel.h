@@ -45,7 +45,25 @@ typedef struct CuKernelApi {
     void (*free_frame)(CuU64 frame);
     CuI32 (*map_page)(CuU64 virtual_address, CuU64 physical_address, CuU64 flags);
 
-    void* reserved[12];
+    /* Beta 1.1 additions.  Consumers must check struct_size. */
+    void (*console_write)(const char* text);
+    void (*console_put)(CuU8 value);
+    CuU32 (*console_columns)(void);
+    CuU32 (*console_rows)(void);
+    void (*power_reboot)(void);
+    void (*power_halt)(void);
+    CuI32 (*setting_get)(const char* key, char* output, CuU32 capacity);
+    CuI32 (*setting_set)(const char* key, const char* value);
+    CuI32 (*fs_read)(const char* path, void* buffer, CuU64 capacity,
+                     CuU64* size);
+    CuI32 (*fs_write)(const char* path, const void* buffer, CuU64 size,
+                      CuU32 flags);
+    CuU32 (*module_count)(void);
+    const char* (*module_name)(CuU32 index);
+    CuU32 (*service_count)(void);
+    const char* (*service_name)(CuU32 index);
+
+    void* reserved[3];
 } CuKernelApi;
 
 #endif /* CU_KERNEL_H */

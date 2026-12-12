@@ -81,6 +81,6 @@ main:
 - Keep lines under 80 columns where practical; the existing tree rarely
   exceeds 79.
 - Shared modules include the architecture-selected API as `"name.hpp"`; the
-  build adds `head/AMD64` or `head/AArch64` to the include path. Code that is
+  build adds `include/AMD64` or `include/AArch64` to the include path. Code that is
   already AMD64-only keeps the historical `"AMD64/name.hpp"` form.
 - No host headers, no C++ runtime, no exceptions, no RTTI in kernel code.
