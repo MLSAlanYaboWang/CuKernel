@@ -3,12 +3,14 @@
 #include "console.hpp"
 #include "cpu.hpp"
 #include "dtb.hpp"
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "heap.hpp"
 #include "kernel.hpp"
 #include "keyboard.hpp"
 #include "memory.hpp"
 #include "module.hpp"
+#include "process.hpp"
+#include "snapshot.hpp"
 #include "net.hpp"
 #include "panic.hpp"
 #include "serial.hpp"
@@ -134,16 +136,17 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
                             disk->boot ? " (boot)" : "");
     }
 
-    if (cu::fat32::initialize()) {
-        for (cu::u32 index = 0; index < cu::fat32::MAX_VOLUMES; ++index) {
-            if (cu::fat32::mounted(index)) {
-                cu::console::printf("[ok] FAT32: /disk%u on %s\n",
+    if (cu::fs::initialize()) {
+        for (cu::u32 index = 0; index < cu::fs::MAX_VOLUMES; ++index) {
+            if (cu::fs::mounted(index)) {
+                cu::console::printf("[ok] %s: /disk%u on %s\n",
+                                    cu::fs::format_name(index),
                                     static_cast<unsigned int>(index + 1),
-                                    cu::fat32::device_name(index));
+                                    cu::fs::device_name(index));
             }
         }
     } else {
-        cu::console::write("[warn] no FAT32 volume mounted; use 'format diskN'\n");
+        cu::console::write("[warn] no filesystem mounted; use 'format diskN'\n");
     }
 
     cu::keyboard::initialize();
@@ -153,6 +156,9 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
         cu::panic("kernel thread scheduler initialization failed");
     }
     cu::net::initialize();
+
+    cu::process::initialize();
+    cu::snapshot::initialize();
 
     if (!cu::module::initialize()) {
         cu::console::write("[warn] one or more required modules failed\n");

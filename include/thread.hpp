@@ -34,7 +34,7 @@ bool initialize();
 
 // Creates a thread that starts at `entry(arg)`. Returns the thread id, or -1.
 int spawn(const char* name, Entry entry, void* argument,
-          usize stack_bytes = 16384);
+          usize stack_bytes = 32768);
 
 // Switches to the next runnable thread. Safe to call with interrupts enabled.
 void yield();

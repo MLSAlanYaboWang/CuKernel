@@ -1,7 +1,7 @@
 #include "AMD64/block.hpp"
 #include "AMD64/bootinfo.hpp"
 #include "AMD64/console.hpp"
-#include "AMD64/fat32.hpp"
+#include "fs.hpp"
 #include "AMD64/cpu.hpp"
 #include "AMD64/gdt.hpp"
 #include "AMD64/heap.hpp"
@@ -13,6 +13,8 @@
 #include "AMD64/memory.hpp"
 #include "AMD64/mouse.hpp"
 #include "module.hpp"
+#include "process.hpp"
+#include "snapshot.hpp"
 #include "net.hpp"
 #include "AMD64/panic.hpp"
 #include "AMD64/pic.hpp"
@@ -134,6 +136,9 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
                         static_cast<unsigned long long>(heap_stats.mapped_bytes / 1024),
                         static_cast<unsigned long long>(heap_stats.free_bytes / 1024));
 
+    cu::process::initialize();
+    cu::snapshot::initialize();
+
     if (!cu::module::initialize()) {
         cu::console::write("[warn] one or more required modules failed\n");
     }
@@ -156,16 +161,17 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
                             disk->boot ? " (boot)" : "");
     }
 
-    if (cu::fat32::initialize()) {
-        for (cu::u32 index = 0; index < cu::fat32::MAX_VOLUMES; ++index) {
-            if (cu::fat32::mounted(index)) {
-                cu::console::printf("[ok] FAT32: /disk%u on %s\n",
+    if (cu::fs::initialize()) {
+        for (cu::u32 index = 0; index < cu::fs::MAX_VOLUMES; ++index) {
+            if (cu::fs::mounted(index)) {
+                cu::console::printf("[ok] %s: /disk%u on %s\n",
+                                    cu::fs::format_name(index),
                                     static_cast<unsigned int>(index + 1),
-                                    cu::fat32::device_name(index));
+                                    cu::fs::device_name(index));
             }
         }
     } else {
-        cu::console::write("[warn] no FAT32 volume mounted; use 'format diskN'\n");
+        cu::console::write("[warn] no filesystem mounted; use 'format diskN'\n");
     }
 
     cu::pic::unmask(cu::pic::IRQ_TIMER);

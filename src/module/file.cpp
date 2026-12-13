@@ -49,7 +49,7 @@ bool File::open()
     if (m_name == nullptr) {
         return false;
     }
-    if (!fat32::lookup(m_name, m_entry, &m_location)) {
+    if (!fs::lookup(m_name, m_entry, &m_location)) {
         return false;
     }
     if ((m_kind == static_cast<usize>(Directory)) != m_entry.directory) {
@@ -76,7 +76,7 @@ isize File::read(void* buffer, usize bytes)
         return -1;
     }
     usize read = 0;
-    if (!fat32::read_at(m_entry, m_offset, buffer, bytes, read)) {
+    if (!fs::read_at(m_entry, m_offset, buffer, bytes, read)) {
         return -1;
     }
     m_offset += read;
@@ -90,7 +90,7 @@ isize File::write(const void* buffer, usize bytes)
         return -1;
     }
     usize written = 0;
-    if (!fat32::write_at(m_entry, m_location, m_offset, buffer, bytes,
+    if (!fs::write_at(m_entry, m_location, m_offset, buffer, bytes,
                          written)) {
         return -1;
     }
@@ -113,7 +113,7 @@ bool File::truncate(usize size)
     if (!m_open || m_kind != static_cast<usize>(DiskFile)) {
         return false;
     }
-    if (!fat32::truncate(m_entry, m_location, size)) {
+    if (!fs::truncate(m_entry, m_location, size)) {
         return false;
     }
     if (m_offset > size) {

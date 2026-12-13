@@ -22,6 +22,11 @@ struct Statistics {
 // Call after vmm::initialize. Fails if the self-test does not hold.
 bool initialize();
 
+// Called by the module loader after CuMemory publishes cu.memory.  Once
+// bound, allocation forwards to the module-owned heap; the in-kernel heap
+// remains available for the boot path and for early diagnostics.
+void bind_service(const void* vtable);
+
 // Returns a 16-byte aligned block of at least `size` bytes, or nullptr.
 // Backing frames are allocated lazily; allocation is first-fit over the free
 // list with block splitting. Zero-size allocations return nullptr.

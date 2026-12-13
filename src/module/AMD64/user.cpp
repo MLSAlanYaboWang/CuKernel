@@ -2,13 +2,14 @@
 #include "console.hpp"
 #include "cpu.hpp"
 #include "cuformat.hpp"
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "file.hpp"
 #include "heap.hpp"
 #include "interrupts.hpp"
 #include "lib.hpp"
 #include "memory.hpp"
 #include "poformat.hpp"
+#include "process.hpp"
 #include "thread.hpp"
 #include "timer.hpp"
 #include "types.hpp"
@@ -59,6 +60,7 @@ struct UserSpace {
 UserSpace g_space;
 UserSpace* g_active_space = nullptr;
 bool g_faulted = false;
+bool g_user_busy = false;
 void reset_user_state();
 
 u64* address_of(u64 physical)
@@ -428,7 +430,7 @@ bool load_and_run(const char* path)
         console::write("usage: run /disk1/app.cuex\n");
         return false;
     }
-    if (!fat32::mounted()) {
+    if (!fs::mounted()) {
         console::write("run: /disk1 is not mounted\n");
         return false;
     }
@@ -623,8 +625,8 @@ u64 sys_open(u64 path_address, u64 flags_value, u64 mode)
         return static_cast<u64>(-CU_ERR_INVALID);
     }
     const u32 flags = static_cast<u32>(flags_value);
-    fat32::Entry entry;
-    const bool exists = fat32::lookup(path, entry);
+    fs::Entry entry;
+    const bool exists = fs::lookup(path, entry);
     if (exists && entry.directory) {
         return static_cast<u64>(-CU_ERR_INVALID);
     }
@@ -632,7 +634,7 @@ u64 sys_open(u64 path_address, u64 flags_value, u64 mode)
         if ((flags & CU_O_CREAT) == 0) {
             return static_cast<u64>(-CU_ERR_CAPABILITY);
         }
-        if (!fat32::create_file(path)) {
+        if (!fs::create_file(path)) {
             return static_cast<u64>(-CU_ERR_NOMEM);
         }
     }
@@ -821,8 +823,8 @@ u64 sys_stat(u64 path_address, u64 stat_address)
     if (!resolve_user_path(requested, path, sizeof(path))) {
         return static_cast<u64>(-CU_ERR_INVALID);
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry)) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry)) {
         return static_cast<u64>(-CU_ERR_CAPABILITY);
     }
     CuStat status = {};
@@ -854,7 +856,7 @@ struct ListContext {
     bool overflow;
 };
 
-bool list_callback(const fat32::Entry& entry, void* raw)
+bool list_callback(const fs::Entry& entry, void* raw)
 {
     auto* context = static_cast<ListContext*>(raw);
     const usize name_length = strlen(entry.name);
@@ -891,7 +893,7 @@ u64 sys_list(u64 path_address, u64 buffer, u64 capacity)
     ListContext context{};
     context.buffer = buffer;
     context.capacity = static_cast<usize>(capacity);
-    if (!fat32::list(path, list_callback, &context)) {
+    if (!fs::list(path, list_callback, &context)) {
         return static_cast<u64>(-CU_ERR_CAPABILITY);
     }
     if (context.overflow) {
@@ -920,8 +922,8 @@ u64 sys_chdir(u64 path_address)
     if (!resolve_user_path(requested, path, sizeof(path))) {
         return static_cast<u64>(-CU_ERR_INVALID);
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry) || !entry.directory) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry) || !entry.directory) {
         return static_cast<u64>(-CU_ERR_CAPABILITY);
     }
     usize length = strlen(path);
@@ -934,26 +936,45 @@ u64 sys_chdir(u64 path_address)
 
 } // namespace
 
-bool run_image(const u8* blob, usize size)
+bool run_image_ex(const u8* blob, usize size, const char* arguments,
+                  RunResult& result)
 {
+    result.loaded = false;
+    result.faulted = false;
+    result.exit_code = 0;
     if (blob == nullptr || size == 0 || size > MAX_IMAGE_BYTES) {
         console::printf("run: invalid image size %llu\n",
                         static_cast<unsigned long long>(size));
         return false;
     }
 
+    while (g_user_busy) {
+        thread::yield();
+    }
+    g_user_busy = true;
+
     const bool is_poex = size >= 4 && memcmp(blob, "PoEx", 4) == 0;
     const bool is_podl = size >= 4 && memcmp(blob, "PoDL", 4) == 0;
     if (is_podl) {
         console::write("run: PoDL has no entry point\n");
+        g_user_busy = false;
         return false;
     }
 
     g_faulted = false;
     reset_user_state();
+    if (arguments != nullptr) {
+        usize length = strlen(arguments);
+        if (length >= sizeof(g_user_arguments)) {
+            length = sizeof(g_user_arguments) - 1;
+        }
+        memcpy(g_user_arguments, arguments, length);
+        g_user_arguments[length] = '\0';
+    }
     release_po_images();
     if (!g_space.create()) {
         console::write("run: cannot create the user address space\n");
+        g_user_busy = false;
         return false;
     }
     u64 entry = 0;
@@ -967,11 +988,13 @@ bool run_image(const u8* blob, usize size)
     if (!loaded) {
         g_space.release();
         release_po_images();
+        g_user_busy = false;
         return false;
     }
     if (!map_user_stack(g_space, stack)) {
         g_space.release();
         release_po_images();
+        g_user_busy = false;
         return false;
     }
 
@@ -981,6 +1004,9 @@ bool run_image(const u8* blob, usize size)
     const u64 code = user_enter(entry, stack, g_space.pml4_phys);
     g_active_space = nullptr;
 
+    result.loaded = true;
+    result.faulted = g_faulted;
+    result.exit_code = code;
     if (g_faulted) {
         console::write("run: user program faulted\n");
     } else {
@@ -990,6 +1016,18 @@ bool run_image(const u8* blob, usize size)
 
     g_space.release();
     release_po_images();
+    g_user_busy = false;
+    return true;
+}
+
+bool run_image(const u8* blob, usize size)
+{
+    RunResult result{};
+    return run_image_ex(blob, size, "", result) && !result.faulted;
+}
+
+bool available()
+{
     return true;
 }
 
@@ -1043,7 +1081,7 @@ void syscall(InterruptFrame* frame)
         char path[USER_PATH_CAPACITY];
         if (!copy_user_path(frame->rdi, requested, sizeof(requested)) ||
             !resolve_user_path(requested, path, sizeof(path)) ||
-            !fat32::make_directory(path)) {
+            !fs::make_directory(path)) {
             frame->rax = static_cast<u64>(-CU_ERR_CAPABILITY);
             return;
         }
@@ -1058,13 +1096,44 @@ void syscall(InterruptFrame* frame)
             frame->rax = static_cast<u64>(-CU_ERR_INVALID);
             return;
         }
-        fat32::Entry entry;
+        fs::Entry entry;
         bool ok = false;
-        if (fat32::lookup(path, entry)) {
-            ok = entry.directory ? fat32::remove_directory(path)
-                                 : fat32::remove_file(path);
+        if (fs::lookup(path, entry)) {
+            ok = entry.directory ? fs::remove_directory(path)
+                                 : fs::remove_file(path);
         }
         frame->rax = ok ? 0 : static_cast<u64>(-CU_ERR_CAPABILITY);
+        return;
+    }
+    case CU_SYS_RENAME: {
+        char old_requested[USER_PATH_CAPACITY];
+        char new_requested[USER_PATH_CAPACITY];
+        char old_path[USER_PATH_CAPACITY];
+        char new_path[USER_PATH_CAPACITY];
+        if (!copy_user_path(frame->rdi, old_requested, sizeof(old_requested)) ||
+            !copy_user_path(frame->rsi, new_requested, sizeof(new_requested)) ||
+            !resolve_user_path(old_requested, old_path, sizeof(old_path)) ||
+            !resolve_user_path(new_requested, new_path, sizeof(new_path)) ||
+            !fs::rename(old_path, new_path)) {
+            frame->rax = static_cast<u64>(-CU_ERR_IO);
+            return;
+        }
+        frame->rax = 0;
+        return;
+    }
+    case CU_SYS_TRUNCATE: {
+        char requested[USER_PATH_CAPACITY];
+        char path[USER_PATH_CAPACITY];
+        fs::Entry entry;
+        fs::Location location;
+        if (!copy_user_path(frame->rdi, requested, sizeof(requested)) ||
+            !resolve_user_path(requested, path, sizeof(path)) ||
+            !fs::lookup(path, entry, &location) || entry.directory ||
+            !fs::truncate(entry, location, static_cast<usize>(frame->rsi))) {
+            frame->rax = static_cast<u64>(-CU_ERR_IO);
+            return;
+        }
+        frame->rax = 0;
         return;
     }
     case CU_SYS_LIST:
@@ -1088,9 +1157,11 @@ void syscall(InterruptFrame* frame)
         frame->rax = 0;
         return;
     }
-    case CU_SYS_GETPID:
-        frame->rax = 1;
+    case CU_SYS_GETPID: {
+        const u32 pid = process::current_pid();
+        frame->rax = pid != 0 ? pid : 1;
         return;
+    }
     case CU_SYS_ARCH:
         frame->rax = CU_ARCH_X86_64;
         return;

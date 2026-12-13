@@ -49,5 +49,7 @@ boot heap is only for module mapping.  The bundle is emitted as
 The module ABI is architecture-neutral.  AArch64 module images use the same
 CuKM header and descriptor; the AArch64 loader window and per-arch build
 flags live in `CuKernel-Standard-Modules/tools/build.py`.  Beta 1.1.0 ships
-AMD64 modules; AArch64 modules build from the same sources and are validated
-by the host checker, with in-guest loading following the AArch64 loader port.
+the full twenty-image set for both architectures, including CuMemory, and the
+AArch64 loader binds the module heap exactly like AMD64.  Every module
+registers its self-test with the core registry, so the release-wide
+`ModuleTests` run reports nineteen passes before the optional `cu.hello`.

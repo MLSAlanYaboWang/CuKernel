@@ -37,9 +37,18 @@ Beta 1.1.0 adds the host and guest tools the distribution needs:
 - **Native file syscalls**: `open/read/write/close/seek/stat/list/mkdir/
   unlink/getcwd/chdir/rename/truncate` on `int 0x80`, in addition to
   `exit/write/ticks/sleep`.
-- **AArch64 module loading**: the common CuKM/CuMB loader is now ported to
-  AArch64 (bundle embedding, descriptor checks, slot mapping); user mode and
-  AArch64 CuKM emission remain follow-up work.
+- **AArch64 parity**: CuMemory owns the AArch64 heap through the same module
+  ABI, the EL0 loader runs AArch64 CuEx images with the native syscall set,
+  and the virtio-net-mmio driver completes the network path on the second
+  architecture.
+- **CuFS v1 in the kernel**: a native driver mounts CuFS volumes as
+  `/disk1..4`, and the filesystem front end dispatches between FAT32 and CuFS
+  so the CooperOS system volume boots directly from CuFS.
+- **Processes and threads**: `CuThread` creates real kernel threads and
+  `CuProcess` spawns, waits for, and collects CuEx/PoEx processes; both
+  architectures share the implementation.
+- **CuNetwork**: ARP, IPv4/IPv6, ICMP/ICMPv6, UDP connections, and device
+  drivers for NE2000 (AMD64) and virtio-net-mmio (AArch64).
 - **Standard module set**: 19 release services in slots 0..18 plus the
   optional `cu.hello` probe; see `docs/MODULE_SET.md`.
 
@@ -174,19 +183,23 @@ Verified in QEMU 11.1.0 with `-machine virt,gic-version=2 -cpu cortex-a57`:
 - exception vector table with register save/restore, GICv2, and the EL1
   generic timer
 - shared bitmap frame allocator, kernel heap, and page-table self-test
-- virtio-mmio block driver (legacy and modern transports) feeding the shared
-  FAT32/VFAT, `File`, and shell modules
+- virtio-mmio block and network drivers (legacy and modern transports)
+  feeding the shared FAT32/CuFS, `File`, `net`, and shell modules
+- EL0 user-mode loader with the native Cu syscall table, per-process address
+  spaces, and `cu.process` spawn/wait support
+- CuMemory binds the module heap exactly like AMD64
 - PSCI system reset
 
 The AArch64 target does not yet provide a framebuffer, PS/2 input, UEFI
-loading, ACPI, SMP, or user mode. It executes from the identity map; the
-higher-half constant is published in `BootInfo` and used for the heap window.
+loading, ACPI, or SMP. It executes from the identity map; the higher-half
+constant is published in `BootInfo` and used for the heap and module windows.
 
 ### Scope boundaries
 
 Stage 2 currently covers the page-table API, the kernel heap, both firmware
-boot paths, block storage, a FAT32/VFAT filesystem, and a minimal CuEx
-user-mode path. The loader rejects PIE images, relocations, imports, and
+boot paths, block storage, FAT32 and native CuFS volumes, a network stack,
+kernel threads and user processes, and the CuEx/PoEx user-mode path on both
+architectures. The loader rejects PIE images, relocations, imports, and
 dependencies; it maps non-PIE segments at 1 TiB, places the user stack at
 2 TiB, and implements the native Cu syscall table (exit, write, open, read,
 close, seek, stat, args, mkdir, unlink, list, getcwd, chdir, ticks, sleep,
@@ -774,10 +787,10 @@ oversized FAT — are rejected with a reason instead of attempting an allocation
 the 64 MiB heap cannot satisfy. A disk smaller than about 33 MiB is likewise
 rejected because FAT32 requires at least 65,525 clusters.
 
-`File` wraps a FAT32 entry and provides `open`, `close`, `read`, `write`,
-`seek`, `truncate`, `size`, `tell`, `kind`, and `name`. It is the handle the
-future user-mode loader will use. `binLoad`, rename, and directory-entry
-timestamps are still deferred; address spaces and user mode come next.
+`File` wraps a volume-neutral entry and provides `open`, `close`, `read`,
+`write`, `seek`, `truncate`, `size`, `tell`, `kind`, and `name`. It is the
+handle the user-mode loader and `cu.process` use. Rename is implemented in
+the `fs` front end; directory-entry timestamps remain deferred.
 
 Writes go straight to the block device and are durable when the call returns:
 IDE PIO issues `FLUSH CACHE` at the end of every write, AHCI issues a

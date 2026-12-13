@@ -1,6 +1,6 @@
 #include "setting.hpp"
 
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "file.hpp"
 #include "lib.hpp"
 
@@ -89,7 +89,7 @@ bool set(const char* key, const char* value)
     if (key == nullptr || value == nullptr || key[0] == '\0') {
         return false;
     }
-    (void)fat32::make_directory(DIRECTORY);
+    (void)fs::make_directory(DIRECTORY);
     char text[MAX_FILE];
     usize size = 0;
     if (!read_all(text, sizeof(text), size)) {
@@ -153,7 +153,7 @@ bool set(const char* key, const char* value)
 
     File file(File::DiskFile, PATH);
     if (!file.open()) {
-        if (!fat32::create_file(PATH) || !file.open()) {
+        if (!fs::create_file(PATH) || !file.open()) {
             return false;
         }
     }

@@ -67,6 +67,10 @@ u64 make_attributes(u64 flags)
         }
     }
 
+    if ((flags & PAGE_USER) != 0) {
+        // AP[1] grants EL0 access; AP[2] selects read-only.
+        attributes |= 1ULL << 6;
+    }
     if ((flags & PAGE_WRITABLE) == 0) {
         attributes |= ATTR_READ_ONLY;
     }

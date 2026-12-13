@@ -3,7 +3,7 @@
 #include "cpu.hpp"
 #include "fileio.hpp"
 #include "cuformat.hpp"
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "file.hpp"
 #include "gui.hpp"
 #include "heap.hpp"
@@ -12,6 +12,7 @@
 #include "memory.hpp"
 #include "module.hpp"
 #include "net.hpp"
+#include "process.hpp"
 #include "reload.hpp"
 #include "serial.hpp"
 #include "shell.hpp"
@@ -50,7 +51,7 @@ constexpr u32 MAX_TASKS = 6;
 constexpr u32 HISTORY_LINES = 16;
 constexpr u32 MAX_TREE_ENTRIES = 24;
 constexpr u32 MAX_TREE_DEPTH = 8;
-constexpr usize WORKER_STACK = 24576;
+constexpr usize WORKER_STACK = 65536;
 
 constexpr u32 ROW_WORKDIR = 0;
 constexpr u32 ROW_LOG_TOP = 1;
@@ -164,7 +165,7 @@ struct DirectoryListContext {
 };
 
 struct EntryBuffer {
-    fat32::Entry entries[MAX_TREE_ENTRIES];
+    fs::Entry entries[MAX_TREE_ENTRIES];
     u32 count;
     bool overflow;
 };
@@ -220,6 +221,7 @@ void command_disks(JobContext&, const char*);
 void command_sector(JobContext&, const char*);
 void command_disk_test(JobContext&, const char*);
 void command_format(JobContext&, const char*);
+void command_format_cufs(JobContext&, const char*);
 void command_list_directories(JobContext&, const char*);
 void command_list_files(JobContext&, const char*);
 void command_filesystem_tree(JobContext&, const char*);
@@ -245,6 +247,12 @@ void command_hex_append(JobContext&, const char*);
 void command_show_file(JobContext&, const char*);
 void command_run(JobContext&, const char*);
 void command_run_image(JobContext&, const char*);
+void command_spawn(JobContext&, const char*);
+void command_process_wait(JobContext&, const char*);
+void command_process_list(JobContext&, const char*);
+void command_module_tests(JobContext&, const char*);
+void command_load_module(JobContext&, const char*);
+void command_unload_module(JobContext&, const char*);
 void command_allocate_memory(JobContext&, const char*);
 void command_free_memory(JobContext&, const char*);
 void command_write_memory(JobContext&, const char*);
@@ -292,6 +300,7 @@ const CommandEntry COMMANDS[] = {
     {"Sector", "sector", false, command_sector},
     {"DiskTest", "disktest", true, command_disk_test},
     {"FormatDisk", "format", true, command_format},
+    {"FormatCuFS", "formatcufs", true, command_format_cufs},
     {"ListDirectories", nullptr, true, command_list_directories},
     {"ListFiles", nullptr, true, command_list_files},
     {"FileSystemTree", nullptr, true, command_filesystem_tree},
@@ -317,6 +326,12 @@ const CommandEntry COMMANDS[] = {
     {"ShowFile", "cat", true, command_show_file},
     {"Run", "run", true, command_run},
     {"RunImage", "runimg", true, command_run_image},
+    {"Spawn", "spawn", true, command_spawn},
+    {"ProcessWait", "pwait", true, command_process_wait},
+    {"ProcessList", "ps", true, command_process_list},
+    {"ModuleTests", "modtest", true, command_module_tests},
+    {"LoadModule", "loadmod", true, command_load_module},
+    {"UnloadModule", "unloadmod", true, command_unload_module},
     {"AllocateMemory", "malloc", false, command_allocate_memory},
     {"FreeMemory", "free", false, command_free_memory},
     {"WriteMemory", nullptr, false, command_write_memory},
@@ -1106,7 +1121,7 @@ bool volume_ready(JobContext& context, const char* canonical)
         ctx_error(context, "invalid path volume\n");
         return false;
     }
-    if (!fat32::mounted(volume - 1)) {
+    if (!fs::mounted(volume - 1)) {
         ctx_error(context, "/disk%u is not mounted (use FormatDisk %u)\n",
                   volume, volume);
         return false;
@@ -1149,8 +1164,8 @@ struct FsGuard {
 
 void command_help(JobContext& context, const char*)
 {
-    fat32::Entry help_entry;
-    if (fat32::lookup("/disk1/system/commands/Help.cucm", help_entry) &&
+    fs::Entry help_entry;
+    if (fs::lookup("/disk1/system/commands/Help.cucm", help_entry) &&
         !help_entry.directory) {
         (void)run_cucm(context, "/disk1/system/commands/Help.cucm", "Help", "");
         return;
@@ -1165,7 +1180,8 @@ void command_help(JobContext& context, const char*)
               "DiskInfo / disks        block devices and mounts\n"
               "Sector                  dump data-disk sectors\n"
               "DiskTest / disktest     storage self-test\n"
-              "FormatDisk / format     format diskN and mount /diskN\n"
+              "FormatDisk / format     format diskN as FAT32 and mount it\n"
+              "FormatCuFS diskN        format diskN as native CuFS\n"
               "ListDirectories         list directories in a path\n"
               "ListFiles               list files in a path with full paths\n"
               "FileSystemTree          print a recursive filesystem tree\n"
@@ -1188,6 +1204,12 @@ void command_help(JobContext& context, const char*)
               "HexAppend / hexa        append hex-encoded bytes to a file\n"
               "ShowFile / cat          print a file\n"
               "Run / run               run a CuEx image\n"
+              "Spawn <path> [args...]  run a CuEx image as a process\n"
+              "ProcessWait <id>        wait for a process and show its code\n"
+              "ProcessList / ps        list kernel processes\n"
+              "ModuleTests             run every registered module self-test\n"
+              "LoadModule <path.cukm>  load a CuKM from the filesystem\n"
+              "UnloadModule <name>     stop and unmap a loaded module\n"
               "RunImage <addr> <size>  run a preloaded CuEx/PoEx image\n"
               "AllocateMemory / malloc allocate a memory handle\n"
               "FreeMemory / free       free a memory handle\n"
@@ -1377,23 +1399,24 @@ void command_disks(JobContext& context, const char*)
     }
     const u32 data_count = block::data_device_count();
     const u32 mountable =
-        data_count < fat32::MAX_VOLUMES ? data_count : fat32::MAX_VOLUMES;
+        data_count < fs::MAX_VOLUMES ? data_count : fs::MAX_VOLUMES;
     for (u32 index = 0; index < mountable; ++index) {
         const block::Device* disk = block::data_device(index);
         if (disk == nullptr) {
             continue;
         }
-        if (fat32::mounted(index)) {
-            ctx_print(context, "disk%u -> /disk%u mounted on %s\n", index + 1,
-                      index + 1, fat32::device_name(index));
+        if (fs::mounted(index)) {
+            ctx_print(context, "disk%u -> /disk%u mounted on %s (%s)\n",
+                      index + 1, index + 1, fs::device_name(index),
+                      fs::format_name(index));
         } else {
             ctx_print(context, "disk%u -> /disk%u not mounted (format disk%u)\n",
                       index + 1, index + 1, index + 1);
         }
     }
-    if (data_count > fat32::MAX_VOLUMES) {
+    if (data_count > fs::MAX_VOLUMES) {
         ctx_warn(context, "%u extra data disk(s) are not mountable (limit %u)\n",
-                 data_count - fat32::MAX_VOLUMES, fat32::MAX_VOLUMES);
+                 data_count - fs::MAX_VOLUMES, fs::MAX_VOLUMES);
     }
     context.severity = severity_max(context.severity, Severity::Info);
 }
@@ -1489,11 +1512,11 @@ bool run_disk_test(JobContext& context)
     const usize total = 8229;
     const u32 seed = 0x9E3779B9U;
 
-    fat32::Entry entry;
-    if (fat32::lookup(path, entry)) {
-        (void)fat32::remove_file(path);
+    fs::Entry entry;
+    if (fs::lookup(path, entry)) {
+        (void)fs::remove_file(path);
     }
-    if (!fat32::create_file(path)) {
+    if (!fs::create_file(path)) {
         return disk_fail(context, "create");
     }
 
@@ -1524,11 +1547,11 @@ bool run_disk_test(JobContext& context)
     ctx_print(context, "disk self-test: wrote %llu bytes\n",
               static_cast<unsigned long long>(total));
 
-    fat32::unmount(0);
-    if (!fat32::mount(*disk, 0)) {
+    fs::unmount(0);
+    if (!fs::mount(*disk, 0)) {
         return disk_fail(context, "remount after write");
     }
-    if (!fat32::lookup(path, entry) || entry.directory || entry.size != total) {
+    if (!fs::lookup(path, entry) || entry.directory || entry.size != total) {
         return disk_fail(context, "size after remount");
     }
     if (!verify_prefix(path, total, seed)) {
@@ -1545,11 +1568,11 @@ bool run_disk_test(JobContext& context)
             return disk_fail(context, "truncate");
         }
     }
-    fat32::unmount(0);
-    if (!fat32::mount(*disk, 0)) {
+    fs::unmount(0);
+    if (!fs::mount(*disk, 0)) {
         return disk_fail(context, "remount after truncate");
     }
-    if (!fat32::lookup(path, entry) || entry.size != 777) {
+    if (!fs::lookup(path, entry) || entry.size != 777) {
         return disk_fail(context, "truncated size on disk");
     }
     if (!verify_prefix(path, 777, seed)) {
@@ -1567,11 +1590,11 @@ bool run_disk_test(JobContext& context)
             return disk_fail(context, "extend write");
         }
     }
-    fat32::unmount(0);
-    if (!fat32::mount(*disk, 0)) {
+    fs::unmount(0);
+    if (!fs::mount(*disk, 0)) {
         return disk_fail(context, "remount after extend");
     }
-    if (!fat32::lookup(path, entry) || entry.size != 1003) {
+    if (!fs::lookup(path, entry) || entry.size != 1003) {
         return disk_fail(context, "extended size on disk");
     }
     {
@@ -1598,10 +1621,10 @@ bool run_disk_test(JobContext& context)
     }
     ctx_print(context, "disk self-test: extend verified\n");
 
-    if (!fat32::remove_file(path)) {
+    if (!fs::remove_file(path)) {
         return disk_fail(context, "remove");
     }
-    if (fat32::lookup(path, entry)) {
+    if (fs::lookup(path, entry)) {
         return disk_fail(context, "file still present after remove");
     }
     ctx_print(context, "disk self-test: PASS\n");
@@ -1632,7 +1655,7 @@ bool parse_volume_number(const char* argument, u32& number)
     u32 value = 0;
     while (*cursor >= '0' && *cursor <= '9') {
         value = value * 10 + static_cast<u32>(*cursor - '0');
-        if (value > fat32::MAX_VOLUMES) {
+        if (value > fs::MAX_VOLUMES) {
             return false;
         }
         ++cursor;
@@ -1642,6 +1665,43 @@ bool parse_volume_number(const char* argument, u32& number)
     }
     number = value;
     return true;
+}
+
+void command_format_cufs(JobContext& context, const char* argument)
+{
+    u32 number = 0;
+    if (!parse_volume_number(argument, number)) {
+        ctx_error(context, "usage: FormatCuFS diskN\n");
+        return;
+    }
+    const u32 volume_index = number - 1;
+    block::Device* disk = block::data_device(volume_index);
+    if (disk == nullptr) {
+        ctx_error(context, "disk%u does not exist\n", number);
+        return;
+    }
+    if (disk->boot) {
+        ctx_error(context, "refusing to format the boot disk\n");
+        return;
+    }
+    ctx_print(context, "formatting disk%u (%s, %llu MiB) as CuFS...\n",
+              number, disk->name,
+              static_cast<unsigned long long>(
+                  disk->sector_count * block::SECTOR_SIZE / (1024 * 1024)));
+    if (fs::format_cufs(*disk, volume_index)) {
+        ctx_print(context, "formatted and mounted /disk%u on %s (CuFS)\n",
+                  number, disk->name);
+        char root[32];
+        usize position = 0;
+        root[0] = '\0';
+        append_text(root, sizeof(root), position, "/disk");
+        append_number(root, sizeof(root), position, number, 10);
+        cache_drop(root, true);
+        copy_text(context.cwd, PATH_CAPACITY, root);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "format failed: %s\n", fs::last_error());
+    }
 }
 
 void command_format(JobContext& context, const char* argument)
@@ -1665,7 +1725,7 @@ void command_format(JobContext& context, const char* argument)
               number, disk->name,
               static_cast<unsigned long long>(
                   disk->sector_count * block::SECTOR_SIZE / (1024 * 1024)));
-    if (fat32::format(*disk, volume_index)) {
+    if (fs::format(*disk, volume_index)) {
         ctx_print(context, "formatted and mounted /disk%u on %s\n", number,
                   disk->name);
         char root[32];
@@ -1677,11 +1737,11 @@ void command_format(JobContext& context, const char* argument)
         copy_text(context.cwd, PATH_CAPACITY, root);
         context.severity = severity_max(context.severity, Severity::Info);
     } else {
-        ctx_error(context, "format failed: %s\n", fat32::last_error());
+        ctx_error(context, "format failed: %s\n", fs::last_error());
     }
 }
 
-bool directory_list_callback(const fat32::Entry& entry, void* raw_context)
+bool directory_list_callback(const fs::Entry& entry, void* raw_context)
 {
     if (!entry.directory) {
         return true;
@@ -1694,7 +1754,7 @@ bool directory_list_callback(const fat32::Entry& entry, void* raw_context)
     return true;
 }
 
-bool file_list_callback(const fat32::Entry& entry, void* raw_context)
+bool file_list_callback(const fs::Entry& entry, void* raw_context)
 {
     if (entry.directory) {
         return true;
@@ -1719,7 +1779,7 @@ void command_list_directories(JobContext& context, const char* argument)
         return;
     }
     DirectoryListContext list{&context, path, 0};
-    if (!fat32::list(path, directory_list_callback, &list)) {
+    if (!fs::list(path, directory_list_callback, &list)) {
         ctx_error(context, "cannot list %s\n", path);
         return;
     }
@@ -1740,7 +1800,7 @@ void command_list_files(JobContext& context, const char* argument)
         return;
     }
     DirectoryListContext list{&context, path, 0};
-    if (!fat32::list(path, file_list_callback, &list)) {
+    if (!fs::list(path, file_list_callback, &list)) {
         ctx_error(context, "cannot list %s\n", path);
         return;
     }
@@ -1750,19 +1810,19 @@ void command_list_files(JobContext& context, const char* argument)
     context.severity = severity_max(context.severity, Severity::Info);
 }
 
-// fat32::list walks with shared sector state, so a recursive tree walk first
+// fs::list walks with shared sector state, so a recursive tree walk first
 // snapshots each directory into heap memory and only then recurses.
-bool collect_directory(const char* path, fat32::Entry*& entries, u32& count)
+bool collect_directory(const char* path, fs::Entry*& entries, u32& count)
 {
     struct Counter {
         u32 count;
     };
     Counter counter{0};
-    auto count_entry = [](const fat32::Entry&, void* raw) -> bool {
+    auto count_entry = [](const fs::Entry&, void* raw) -> bool {
         ++static_cast<Counter*>(raw)->count;
         return true;
     };
-    if (!fat32::list(path, count_entry, &counter)) {
+    if (!fs::list(path, count_entry, &counter)) {
         return false;
     }
     entries = nullptr;
@@ -1770,25 +1830,25 @@ bool collect_directory(const char* path, fat32::Entry*& entries, u32& count)
     if (count == 0) {
         return true;
     }
-    entries = static_cast<fat32::Entry*>(
-        heap::allocate(count * sizeof(fat32::Entry)));
+    entries = static_cast<fs::Entry*>(
+        heap::allocate(count * sizeof(fs::Entry)));
     if (entries == nullptr) {
         return false;
     }
     struct Filler {
-        fat32::Entry* entries;
+        fs::Entry* entries;
         u32 count;
         u32 used;
     };
     Filler filler{entries, count, 0};
-    auto fill_entry = [](const fat32::Entry& entry, void* raw) -> bool {
+    auto fill_entry = [](const fs::Entry& entry, void* raw) -> bool {
         auto* state = static_cast<Filler*>(raw);
         if (state->used < state->count) {
             state->entries[state->used++] = entry;
         }
         return true;
     };
-    if (!fat32::list(path, fill_entry, &filler)) {
+    if (!fs::list(path, fill_entry, &filler)) {
         heap::deallocate(entries);
         entries = nullptr;
         count = 0;
@@ -1804,7 +1864,7 @@ void print_tree(JobContext& context, const char* path, u32 depth)
         ctx_warn(context, "%s: directory tree is too deep\n", path);
         return;
     }
-    fat32::Entry* entries = nullptr;
+    fs::Entry* entries = nullptr;
     u32 count = 0;
     if (!collect_directory(path, entries, count)) {
         ctx_error(context, "cannot enumerate %s\n", path);
@@ -1814,7 +1874,7 @@ void print_tree(JobContext& context, const char* path, u32 depth)
         ctx_print(context, "(empty)\n");
     }
     for (u32 index = 0; index < count; ++index) {
-        const fat32::Entry& entry = entries[index];
+        const fs::Entry& entry = entries[index];
         char line[PATH_CAPACITY];
         usize position = 0;
         line[0] = '\0';
@@ -1846,8 +1906,8 @@ void command_filesystem_tree(JobContext& context, const char* argument)
     if (!volume_ready(context, path)) {
         return;
     }
-    fat32::Entry root;
-    if (!fat32::lookup(path, root) || !root.directory) {
+    fs::Entry root;
+    if (!fs::lookup(path, root) || !root.directory) {
         ctx_error(context, "not a directory: %s\n", path);
         return;
     }
@@ -1869,7 +1929,7 @@ void command_create_directory(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    if (fat32::make_directory(path)) {
+    if (fs::make_directory(path)) {
         ctx_print(context, "created directory %s\n", path);
         context.severity = severity_max(context.severity, Severity::Info);
     } else {
@@ -1884,13 +1944,13 @@ bool remove_tree(JobContext& context, const char* path, u32 depth,
         ctx_error(context, "directory tree is too deep\n");
         return false;
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry)) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry)) {
         ctx_error(context, "no such file or directory: %s\n", path);
         return false;
     }
     if (!entry.directory) {
-        if (!fat32::remove_file(path)) {
+        if (!fs::remove_file(path)) {
             ctx_error(context, "cannot remove %s\n", path);
             return false;
         }
@@ -1909,7 +1969,7 @@ bool remove_tree(JobContext& context, const char* path, u32 depth,
     }
     buffer->count = 0;
     buffer->overflow = false;
-    auto collect = [](const fat32::Entry& candidate, void* raw) -> bool {
+    auto collect = [](const fs::Entry& candidate, void* raw) -> bool {
         auto* state = static_cast<EntryBuffer*>(raw);
         if (state->count >= MAX_TREE_ENTRIES) {
             state->overflow = true;
@@ -1918,7 +1978,7 @@ bool remove_tree(JobContext& context, const char* path, u32 depth,
         state->entries[state->count++] = candidate;
         return true;
     };
-    if (!fat32::list(path, collect, buffer) || buffer->overflow) {
+    if (!fs::list(path, collect, buffer) || buffer->overflow) {
         heap::deallocate(buffer);
         ctx_error(context, "cannot enumerate %s (too many entries?)\n", path);
         return false;
@@ -1932,7 +1992,7 @@ bool remove_tree(JobContext& context, const char* path, u32 depth,
         }
     }
     heap::deallocate(buffer);
-    if (!fat32::remove_directory(path)) {
+    if (!fs::remove_directory(path)) {
         ctx_error(context, "cannot remove directory %s\n", path);
         return false;
     }
@@ -1972,8 +2032,8 @@ void command_change_directory(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry) || !entry.directory) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry) || !entry.directory) {
         ctx_error(context, "not a directory: %s\n", path);
         return;
     }
@@ -2020,7 +2080,7 @@ void command_create_file(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    if (fat32::create_file(path)) {
+    if (fs::create_file(path)) {
         ctx_print(context, "created file %s\n", path);
         context.severity = severity_max(context.severity, Severity::Info);
     } else {
@@ -2041,7 +2101,7 @@ void command_destroy_file(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    if (fat32::remove_file(path)) {
+    if (fs::remove_file(path)) {
         ctx_print(context, "removed file %s\n", path);
         context.severity = severity_max(context.severity, Severity::Info);
     } else {
@@ -2052,30 +2112,30 @@ void command_destroy_file(JobContext& context, const char* argument)
 bool copy_file_impl(JobContext& context, const char* source,
                     const char* destination, bool overwrite)
 {
-    fat32::Entry source_entry;
-    if (!fat32::lookup(source, source_entry) || source_entry.directory) {
+    fs::Entry source_entry;
+    if (!fs::lookup(source, source_entry) || source_entry.directory) {
         ctx_error(context, "cannot read file %s\n", source);
         return false;
     }
 
     char target[PATH_CAPACITY];
     copy_text(target, sizeof(target), destination);
-    fat32::Entry target_entry;
-    if (fat32::lookup(target, target_entry) && target_entry.directory) {
+    fs::Entry target_entry;
+    if (fs::lookup(target, target_entry) && target_entry.directory) {
         char joined[PATH_CAPACITY];
         join_path(target, base_name(source), joined, sizeof(joined));
         copy_text(target, sizeof(target), joined);
-        if (fat32::lookup(target, target_entry) && target_entry.directory) {
+        if (fs::lookup(target, target_entry) && target_entry.directory) {
             ctx_error(context, "%s is a directory\n", target);
             return false;
         }
     }
-    const bool exists = fat32::lookup(target, target_entry);
+    const bool exists = fs::lookup(target, target_entry);
     if (exists && !target_entry.directory && !overwrite) {
         ctx_error(context, "%s already exists\n", target);
         return false;
     }
-    if (!exists && !fat32::create_file(target)) {
+    if (!exists && !fs::create_file(target)) {
         ctx_error(context, "cannot create %s\n", target);
         return false;
     }
@@ -2124,14 +2184,14 @@ bool copy_tree_impl(JobContext& context, const char* source,
         ctx_error(context, "directory tree is too deep\n");
         return false;
     }
-    fat32::Entry source_entry;
-    if (!fat32::lookup(source, source_entry) || !source_entry.directory) {
+    fs::Entry source_entry;
+    if (!fs::lookup(source, source_entry) || !source_entry.directory) {
         ctx_error(context, "not a directory: %s\n", source);
         return false;
     }
-    fat32::Entry destination_entry;
-    if (!fat32::lookup(destination, destination_entry)) {
-        if (!fat32::make_directory(destination)) {
+    fs::Entry destination_entry;
+    if (!fs::lookup(destination, destination_entry)) {
+        if (!fs::make_directory(destination)) {
             ctx_error(context, "cannot create %s\n", destination);
             return false;
         }
@@ -2147,7 +2207,7 @@ bool copy_tree_impl(JobContext& context, const char* source,
     }
     buffer->count = 0;
     buffer->overflow = false;
-    auto collect = [](const fat32::Entry& candidate, void* raw) -> bool {
+    auto collect = [](const fs::Entry& candidate, void* raw) -> bool {
         auto* state = static_cast<EntryBuffer*>(raw);
         if (state->count >= MAX_TREE_ENTRIES) {
             state->overflow = true;
@@ -2156,7 +2216,7 @@ bool copy_tree_impl(JobContext& context, const char* source,
         state->entries[state->count++] = candidate;
         return true;
     };
-    if (!fat32::list(source, collect, buffer) || buffer->overflow) {
+    if (!fs::list(source, collect, buffer) || buffer->overflow) {
         heap::deallocate(buffer);
         ctx_error(context, "cannot enumerate %s (too many entries?)\n",
                   source);
@@ -2245,8 +2305,8 @@ void command_cut_file(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry) || entry.directory) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry) || entry.directory) {
         ctx_error(context, "not a file: %s\n", path);
         return;
     }
@@ -2270,8 +2330,8 @@ void command_cut_directory(JobContext& context, const char* argument)
         !volume_ready(context, path)) {
         return;
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry) || !entry.directory) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry) || !entry.directory) {
         ctx_error(context, "not a directory: %s\n", path);
         return;
     }
@@ -2296,8 +2356,8 @@ void command_paste_file(JobContext& context, const char* argument)
         !volume_ready(context, destination)) {
         return;
     }
-    fat32::Entry destination_entry;
-    if (fat32::lookup(destination, destination_entry) &&
+    fs::Entry destination_entry;
+    if (fs::lookup(destination, destination_entry) &&
         destination_entry.directory) {
         char joined[PATH_CAPACITY];
         join_path(destination, base_name(context.term->clip_path), joined,
@@ -2307,7 +2367,7 @@ void command_paste_file(JobContext& context, const char* argument)
     if (!copy_file_impl(context, context.term->clip_path, destination, false)) {
         return;
     }
-    if (!fat32::remove_file(context.term->clip_path)) {
+    if (!fs::remove_file(context.term->clip_path)) {
         ctx_warn(context, "copied but could not remove %s\n",
                  context.term->clip_path);
         return;
@@ -2334,8 +2394,8 @@ void command_paste_directory(JobContext& context, const char* argument)
         !volume_ready(context, destination)) {
         return;
     }
-    fat32::Entry destination_entry;
-    if (fat32::lookup(destination, destination_entry) &&
+    fs::Entry destination_entry;
+    if (fs::lookup(destination, destination_entry) &&
         destination_entry.directory) {
         char joined[PATH_CAPACITY];
         join_path(destination, base_name(context.term->clip_path), joined,
@@ -2389,7 +2449,7 @@ void command_rename_file(JobContext& context, const char* argument)
     if (!copy_file_impl(context, source_path, destination, false)) {
         return;
     }
-    if (!fat32::remove_file(source_path)) {
+    if (!fs::remove_file(source_path)) {
         ctx_warn(context, "copied but could not remove %s\n", source_path);
         return;
     }
@@ -2482,13 +2542,13 @@ void write_file(JobContext& context, const char* argument, bool append)
     if (!volume_ready(context, path)) {
         return;
     }
-    fat32::Entry existing;
-    if (fat32::lookup(path, existing)) {
+    fs::Entry existing;
+    if (fs::lookup(path, existing)) {
         if (existing.directory) {
             ctx_error(context, "%s is a directory\n", path);
             return;
         }
-    } else if (!fat32::create_file(path)) {
+    } else if (!fs::create_file(path)) {
         ctx_error(context, "cannot create %s\n", path);
         return;
     }
@@ -2585,13 +2645,13 @@ void command_hex_append(JobContext& context, const char* argument)
     if (!volume_ready(context, path)) {
         return;
     }
-    fat32::Entry existing;
-    if (fat32::lookup(path, existing)) {
+    fs::Entry existing;
+    if (fs::lookup(path, existing)) {
         if (existing.directory) {
             ctx_error(context, "%s is a directory\n", path);
             return;
         }
-    } else if (!fat32::create_file(path)) {
+    } else if (!fs::create_file(path)) {
         ctx_error(context, "cannot create %s\n", path);
         return;
     }
@@ -2683,6 +2743,136 @@ void command_run(JobContext& context, const char* argument)
         return;
     }
     (void)user::run(path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_load_module(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    trim_argument(argument, requested, sizeof(requested));
+    if (requested[0] == '\0' ||
+        !resolve_argument_path(context.cwd, requested, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        ctx_error(context, "usage: LoadModule <path.cukm>\n");
+        return;
+    }
+    if (module::load_file(path)) {
+        ctx_print(context, "module loaded: %s\n", path);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "module load failed: %s\n", path);
+    }
+}
+
+void command_unload_module(JobContext& context, const char* argument)
+{
+    char name[64];
+    trim_argument(argument, name, sizeof(name));
+    if (name[0] == '\0') {
+        ctx_error(context, "usage: UnloadModule <name>\n");
+        return;
+    }
+    if (module::unload(name)) {
+        ctx_print(context, "module unloaded: %s\n", name);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "cannot unload module: %s\n", name);
+    }
+}
+
+void command_module_tests(JobContext& context, const char*)
+{
+    u32 passed = 0;
+    u32 failed = 0;
+    if (!module::run_tests(passed, failed)) {
+        ctx_error(context, "cu.test service is not available\n");
+        return;
+    }
+    ctx_print(context, "module self-tests: %u passed, %u failed\n", passed,
+              failed);
+    if (failed != 0) {
+        context.severity = severity_max(context.severity, Severity::Warning);
+    } else {
+        context.severity = severity_max(context.severity, Severity::Info);
+    }
+}
+
+void command_spawn(JobContext& context, const char* argument)
+{
+    char requested[PATH_CAPACITY];
+    char path[PATH_CAPACITY];
+    const char* cursor = argument;
+    if (!next_token(cursor, requested, sizeof(requested))) {
+        ctx_error(context, "usage: Spawn <path.cuex> [args...]\n");
+        return;
+    }
+    if (!resolve_argument_path(context.cwd, requested, path, sizeof(path)) ||
+        !volume_ready(context, path)) {
+        return;
+    }
+    if (!process::available()) {
+        ctx_error(context, "process execution is not available\n");
+        return;
+    }
+    char storage[8][128];
+    const char* arguments[8];
+    u32 count = 0;
+    char token[128];
+    while (count < 8 && next_token(cursor, token, sizeof(token))) {
+        usize length = strlen(token);
+        if (length + 1 > sizeof(storage[count])) {
+            ctx_error(context, "argument is too long\n");
+            return;
+        }
+        memcpy(storage[count], token, length + 1);
+        arguments[count] = storage[count];
+        ++count;
+    }
+    u32 id = 0;
+    if (!process::spawn(path, arguments, count, id)) {
+        ctx_error(context, "cannot spawn %s\n", path);
+        return;
+    }
+    ctx_print(context, "process %u started: %s\n", id, path);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_process_wait(JobContext& context, const char* argument)
+{
+    char token[32];
+    trim_argument(argument, token, sizeof(token));
+    u32 id = 0;
+    if (!parse_u32(token, id) || id == 0) {
+        ctx_error(context, "usage: ProcessWait <id>\n");
+        return;
+    }
+    i32 status = 0;
+    if (!process::wait(id, status)) {
+        ctx_error(context, "no such process: %u\n", id);
+        return;
+    }
+    ctx_print(context, "process %u exited with code %d\n", id, status);
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_process_list(JobContext& context, const char*)
+{
+    bool any = false;
+    for (u32 index = 0; index < process::MAX_PROCESSES; ++index) {
+        process::Info info{};
+        if (!process::info(index, info)) {
+            continue;
+        }
+        any = true;
+        ctx_print(context, "process %u pid %u thread %u %s %s\n",
+                  info.id, info.pid, info.thread_id,
+                  info.state == process::State::Running ? "running" : "done",
+                  info.name != nullptr ? info.name : "?");
+    }
+    if (!any) {
+        ctx_print(context, "(no processes)\n");
+    }
     context.severity = severity_max(context.severity, Severity::Info);
 }
 
@@ -3804,8 +3994,8 @@ bool expand_variables(JobContext& context, const char* input, char* output,
 
 bool file_is_script(const char* path)
 {
-    fat32::Entry entry;
-    return fat32::lookup(path, entry) && !entry.directory;
+    fs::Entry entry;
+    return fs::lookup(path, entry) && !entry.directory;
 }
 
 bool run_script(JobContext& context, const char* path, u32 depth);
@@ -3834,7 +4024,7 @@ struct CommandScan {
     bool any;
 };
 
-bool command_scan_entry(const fat32::Entry& entry, void* raw)
+bool command_scan_entry(const fs::Entry& entry, void* raw)
 {
     auto* scan = static_cast<CommandScan*>(raw);
     const char* name = entry.name;
@@ -3858,7 +4048,7 @@ bool command_scan_entry(const fat32::Entry& entry, void* raw)
 void list_external_commands(JobContext& context, const char* directory)
 {
     CommandScan scan{&context, directory, false};
-    (void)fat32::list(directory, command_scan_entry, &scan);
+    (void)fs::list(directory, command_scan_entry, &scan);
 }
 
 constexpr u32 MAX_APPLICATIONS = 16;
@@ -3870,7 +4060,7 @@ struct AppCollect {
     u32 count;
 };
 
-bool app_collect_entry(const fat32::Entry& entry, void* raw)
+bool app_collect_entry(const fs::Entry& entry, void* raw)
 {
     if (!entry.directory || entry.name[0] == '.') {
         return true;
@@ -3888,7 +4078,7 @@ u32 collect_applications()
 {
     g_application_count = 0;
     AppCollect collect{0};
-    (void)fat32::list("/disk1/software/application", app_collect_entry,
+    (void)fs::list("/disk1/software/application", app_collect_entry,
                       &collect);
     g_application_count = collect.count;
     return g_application_count;
@@ -3902,7 +4092,7 @@ struct ProgScan {
     bool found;
 };
 
-bool prog_scan_entry(const fat32::Entry& entry, void* raw)
+bool prog_scan_entry(const fs::Entry& entry, void* raw)
 {
     if (entry.directory) {
         return true;
@@ -3957,7 +4147,7 @@ void list_application_commands(JobContext& context)
         append_text(path, sizeof(path), position, g_application_names[index]);
         append_text(path, sizeof(path), position, "/prog");
         CommandScan commands{&context, "application", false};
-        (void)fat32::list(path, command_scan_entry, &commands);
+        (void)fs::list(path, command_scan_entry, &commands);
     }
 }
 
@@ -3971,8 +4161,8 @@ bool find_external_path(JobContext& context, const char* name, char* output,
     append_text(candidate, sizeof(candidate), position, "/");
     append_text(candidate, sizeof(candidate), position, name);
     append_text(candidate, sizeof(candidate), position, ".cucm");
-    fat32::Entry entry;
-    if (fat32::lookup(candidate, entry)) {
+    fs::Entry entry;
+    if (fs::lookup(candidate, entry)) {
         copy_text(output, capacity, candidate);
         return true;
     }
@@ -3982,7 +4172,7 @@ bool find_external_path(JobContext& context, const char* name, char* output,
     append_text(candidate, sizeof(candidate), position, "/");
     append_text(candidate, sizeof(candidate), position, name);
     append_text(candidate, sizeof(candidate), position, ".cucm");
-    if (fat32::lookup(candidate, entry)) {
+    if (fs::lookup(candidate, entry)) {
         copy_text(output, capacity, candidate);
         return true;
     }
@@ -3998,7 +4188,7 @@ bool find_external_path(JobContext& context, const char* name, char* output,
                     g_application_names[index]);
         append_text(directory, sizeof(directory), position, "/prog");
         ProgScan scan{name, directory, output, capacity, false};
-        (void)fat32::list(directory, prog_scan_entry, &scan);
+        (void)fs::list(directory, prog_scan_entry, &scan);
         if (scan.found) {
             return true;
         }
@@ -4126,8 +4316,8 @@ bool script_condition(JobContext& context, const char* cursor, bool& result,
             !resolve_path(context.cwd, expression, path, sizeof(path))) {
             return false;
         }
-        fat32::Entry entry;
-        result = fat32::lookup(path, entry);
+        fs::Entry entry;
+        result = fs::lookup(path, entry);
     } else if (equals_ci(token, "equal") || equals_ci(token, "notequal")) {
         const bool invert = equals_ci(token, "notequal");
         char left[128];
@@ -4379,8 +4569,8 @@ constexpr u32 MAX_INSTALL_DEPTH = 16;
 
 bool ensure_directory(const char* path)
 {
-    fat32::Entry entry;
-    if (fat32::lookup(path, entry)) {
+    fs::Entry entry;
+    if (fs::lookup(path, entry)) {
         return entry.directory;
     }
     char parent[PATH_CAPACITY];
@@ -4398,7 +4588,7 @@ bool ensure_directory(const char* path)
     if (!ensure_directory(parent)) {
         return false;
     }
-    return fat32::make_directory(path);
+    return fs::make_directory(path);
 }
 
 bool package_text(const u8* blob, usize size, const char* member, char* output,
@@ -4598,9 +4788,9 @@ bool cup_member(const char* path, u64 size, void* raw)
         install->failed = true;
         return false;
     }
-    fat32::Entry existing;
-    if (!fat32::create_file(destination)) {
-        if (!fat32::lookup(destination, existing) || existing.directory) {
+    fs::Entry existing;
+    if (!fs::create_file(destination)) {
+        if (!fs::lookup(destination, existing) || existing.directory) {
             ctx_error(*install->context, "cup: cannot create %s\n", destination);
             heap::deallocate(buffer);
             install->failed = true;
@@ -4831,7 +5021,7 @@ struct CupList {
     JobContext* context;
 };
 
-bool cup_list_entry(const fat32::Entry& entry, void* raw)
+bool cup_list_entry(const fs::Entry& entry, void* raw)
 {
     if (!entry.directory) {
         return true;
@@ -4902,7 +5092,7 @@ void command_cup(JobContext& context, const char* argument)
     if (equals_ci(action, "list")) {
         ctx_print(context, "installed packages in %s:\n", APPLICATION_ROOT);
         CupList list{&context};
-        (void)fat32::list(APPLICATION_ROOT, cup_list_entry, &list);
+        (void)fs::list(APPLICATION_ROOT, cup_list_entry, &list);
         return;
     }
     if (equals_ci(action, "info")) {
@@ -4945,12 +5135,12 @@ void command_cup(JobContext& context, const char* argument)
         append_text(path, sizeof(path), position, APPLICATION_ROOT);
         append_text(path, sizeof(path), position, "/");
         append_text(path, sizeof(path), position, name);
-        fat32::Entry entry;
-        if (!fat32::lookup(path, entry) || !entry.directory) {
+        fs::Entry entry;
+        if (!fs::lookup(path, entry) || !entry.directory) {
             ctx_error(context, "cup: %s is not installed\n", name);
             return;
         }
-        if (!fat32::remove_directory(path)) {
+        if (!fs::remove_directory(path)) {
             ctx_error(context, "cup: cannot remove %s\n", path);
             return;
         }
@@ -5017,8 +5207,8 @@ bool run_path_command(JobContext& context, const char* command,
     if (!volume_ready(context, path)) {
         return true;
     }
-    fat32::Entry entry;
-    if (!fat32::lookup(path, entry) || entry.directory) {
+    fs::Entry entry;
+    if (!fs::lookup(path, entry) || entry.directory) {
         return false;
     }
     (void)argument;

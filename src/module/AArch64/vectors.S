@@ -107,7 +107,7 @@ vector_table:
 .Lel0_sync:
     save_frame
     mov x0, sp
-    bl aarch64_exception_dispatch
+    bl aarch64_user_sync_dispatch
     restore_frame
 
 .Lel0_irq:

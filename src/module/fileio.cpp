@@ -1,6 +1,6 @@
 #include "fileio.hpp"
 
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "file.hpp"
 
 namespace cu {
@@ -35,12 +35,12 @@ bool write(const char* path, const void* buffer, usize size, u32 flags)
     if (path == nullptr || (buffer == nullptr && size != 0)) {
         return false;
     }
-    fat32::Entry existing;
-    if (fat32::lookup(path, existing)) {
+    fs::Entry existing;
+    if (fs::lookup(path, existing)) {
         if (existing.directory) {
             return false;
         }
-    } else if (!fat32::create_file(path)) {
+    } else if (!fs::create_file(path)) {
         return false;
     }
     File file(File::DiskFile, path);

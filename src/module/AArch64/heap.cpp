@@ -5,6 +5,8 @@
 #include "types.hpp"
 #include "vmm.hpp"
 
+#include "cu/memory.h"
+
 namespace cu {
 namespace heap {
 
@@ -39,6 +41,7 @@ usize g_used_payload = 0;
 usize g_allocated_blocks = 0;
 usize g_allocation_count = 0;
 bool g_initialized = false;
+const CuMemoryVtable* g_memory = nullptr;
 
 class InterruptGuard {
 public:
@@ -305,9 +308,24 @@ bool initialize()
     g_used_payload = 0;
     g_allocated_blocks = 0;
     g_allocation_count = 0;
+    g_memory = nullptr;
     g_initialized = true;
 
     return self_test();
+}
+
+void bind_service(const void* vtable)
+{
+    if (vtable == nullptr) {
+        return;
+    }
+    const CuMemoryVtable* memory = static_cast<const CuMemoryVtable*>(vtable);
+    if (memory->struct_size < sizeof(CuMemoryVtable) ||
+        memory->alloc == nullptr || memory->free == nullptr ||
+        memory->statistics == nullptr) {
+        return;
+    }
+    g_memory = memory;
 }
 
 void* allocate(usize size)
@@ -315,6 +333,9 @@ void* allocate(usize size)
     if (!g_initialized || size == 0 ||
         size > HEAP_CAPACITY - BLOCK_HEADER_SIZE) {
         return nullptr;
+    }
+    if (g_memory != nullptr) {
+        return g_memory->alloc(static_cast<CuU64>(size), HEAP_ALIGNMENT);
     }
 
     const usize needed = round_up(size + BLOCK_HEADER_SIZE, HEAP_ALIGNMENT);
@@ -335,6 +356,10 @@ void* allocate(usize size)
 void deallocate(void* pointer)
 {
     if (!g_initialized || pointer == nullptr) {
+        return;
+    }
+    if (g_memory != nullptr) {
+        g_memory->free(pointer);
         return;
     }
 
@@ -371,6 +396,24 @@ void deallocate(void* pointer)
 
 Statistics statistics()
 {
+    if (g_memory != nullptr) {
+        CuHeapStatistics stats = {};
+        Statistics result{};
+        if (g_memory->statistics(&stats) == CU_OK) {
+            result.virtual_base = stats.virtual_base;
+            result.mapped_bytes = static_cast<usize>(stats.mapped_bytes);
+            result.used_bytes = static_cast<usize>(stats.used_bytes);
+            result.free_bytes = static_cast<usize>(stats.free_bytes);
+            result.largest_free = static_cast<usize>(stats.largest_free);
+            result.free_blocks = static_cast<usize>(stats.free_blocks);
+            result.allocated_blocks =
+                static_cast<usize>(stats.allocated_blocks);
+            result.allocation_count =
+                static_cast<usize>(stats.allocation_count);
+            return result;
+        }
+    }
+
     InterruptGuard guard;
 
     Statistics result{};

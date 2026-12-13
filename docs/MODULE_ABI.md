@@ -91,6 +91,6 @@ image whose arch or sys it cannot execute; zero is accepted as legacy and
 treated as native/current-arch.
 
 AArch64 loads the same CuMB/CuKM bundle from `sdk/ld/module-aarch64.ld`
-images; `cu.memory` remains AMD64-only until the AArch64 heap service is
-bound, so the AArch64 bundle has 18 release modules plus the optional
-`cu.hello` probe.
+images.  The AArch64 loader binds `cu.memory` exactly like AMD64, so both
+architectures embed the full twenty-image set (nineteen release modules plus
+the optional `cu.hello` probe).

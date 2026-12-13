@@ -84,19 +84,20 @@ Legacy images with zeroed fields are accepted as native/current-arch.
 ## Standard modules
 
 `CuKernel-Standard-Modules` implements the 19 runtime services listed in
-`docs/MODULE_SET.md`.  `cu.memory` owns the kernel heap; `cu.log`,
-`cu.console`, `cu.time`, `cu.setting`, `cu.power`, `cu.monitor`, `cu.locker`,
-`cu.snapshot`, `cu.test`, `cu.module` and `cu.bridge` are live in Beta 1.1.0.
-Device, disk, filesystem, network, thread, process and loader services are
-published as capability-gated proxies over the core API; their full
-user-mode backends follow in Beta 1.2.
+`docs/MODULE_SET.md`.  `cu.memory` owns the kernel heap on both architectures.  All nineteen release
+services are live in Beta 1.1.0: log, memory, console, time, thread, device,
+disk, filesystem, network, process, loader, setting, power, monitor, locker,
+snapshot, bridge, module and test.  `cu.thread` and `cu.process` run real
+kernel threads and user processes, `cu.disk`/`cu.fs` reach the block layer and
+the FAT32/CuFS front end, `cu.net` drives the kernel UDP/ICMP stack, and
+`cu.loader` executes CuEx/PoEx images through the process service.
 
 ## New platform modules
 
 | Module | Form | Beta 1.1.0 state |
 |--------|------|------------------|
 | `CuInstaller` | CooperOS CuEx application | installs a checked module manifest, creates Administrator/User/Guest accounts, writes CooperOS to a CuFS disk |
-| `CuFS` | kernel filesystem + host tool | v1 spec, formatter, checker, host reader/writer; kernel mount in 1.1 |
+| `CuFS` | kernel filesystem + host tool | v1 spec, formatter, checker, host reader/writer; kernel driver mounts CuFS as `/disk1..4`, and CooperOS boots from a CuFS data volume |
 | `CuZipper` | `cuco` tool + CuEx front-end | zip/mxa/cupk/cucm/cuic pack, unpack, inspect |
 | `CuPackage` (`cup`) | `cuco` tool + CuEx front-end | install/remove/list/info, dependency resolution |
 | `CuDesktop` | planned 1.2 | — |

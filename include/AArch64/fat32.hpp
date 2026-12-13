@@ -1,21 +1,18 @@
 #pragma once
 
 #include "block.hpp"
+#include "fs.hpp"
 #include "types.hpp"
 
 namespace cu {
 namespace fat32 {
 
-constexpr usize MAX_NAME_LENGTH = 255;
-constexpr u32 MAX_VOLUMES = 4;
+constexpr usize MAX_NAME_LENGTH = fs::MAX_NAME_LENGTH;
+constexpr u32 MAX_VOLUMES = fs::MAX_VOLUMES;
 
-struct Entry {
-    char name[MAX_NAME_LENGTH + 1];
-    bool directory;
-    u32 size;
-    u32 first_cluster;
-    u32 volume; // 0 = /disk1, 1 = /disk2, ...
-};
+// The FAT32 backend shares the volume-neutral entry and callback types with
+// the CuFS backend so the fs:: front end can dispatch without copying.
+using Entry = fs::Entry;
 
 // Where the short directory entry for an open file lives. Mutating operations
 // need it so they can update the on-disk size and first-cluster fields.
@@ -25,7 +22,7 @@ struct Location {
     u32 lfn_count;
 };
 
-using ListCallback = bool (*)(const Entry&, void*);
+using ListCallback = fs::ListCallback;
 
 // Mounts every non-boot block device that carries a FAT32 volume. Disk i is
 // mounted at /disk<i+1>; blank or non-FAT32 disks stay unmounted.

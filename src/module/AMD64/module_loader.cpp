@@ -1,14 +1,22 @@
 #include "module.hpp"
 
+#include "block.hpp"
 #include "bundle.hpp"
 #include "console.hpp"
 #include "cupack.hpp"
 #include "heap.hpp"
+#include "file.hpp"
 #include "fileio.hpp"
+#include "fs.hpp"
 #include "setting.hpp"
 #include "cpu.hpp"
 #include "lib.hpp"
 #include "memory.hpp"
+#include "module_api.hpp"
+#include "net.hpp"
+#include "process.hpp"
+#include "snapshot.hpp"
+#include "thread.hpp"
 #include "panic.hpp"
 #include "timer.hpp"
 #include "vmm.hpp"
@@ -33,6 +41,7 @@ namespace {
 constexpr u32 MAX_SERVICES = 64;
 
 Info g_modules[CU_MODULE_SLOT_COUNT];
+cupack::ModuleView g_views[CU_MODULE_SLOT_COUNT];
 u32 g_module_count = 0;
 u32 g_current_id = 0;
 u64 g_current_capabilities = 0;
@@ -222,14 +231,24 @@ CuCapability api_capabilities()
     cu::panic("%s", message != nullptr ? message : "module panic");
 }
 
-CuI32 api_snapshot_register(const CuSnapshotProvider*)
+CuI32 api_snapshot_register(const CuSnapshotProvider* provider)
 {
-    return CU_ERR_UNSUPPORTED;
+    return static_cast<CuI32>(snapshot::register_provider(provider));
 }
 
-CuI32 api_snapshot_unregister(const char*)
+CuI32 api_snapshot_unregister(const char* name)
 {
-    return CU_ERR_UNSUPPORTED;
+    return static_cast<CuI32>(snapshot::unregister_provider(name));
+}
+
+CuI32 api_module_load(const char* path)
+{
+    return module::load_file(path) ? CU_OK : CU_ERR_IO;
+}
+
+CuI32 api_module_unload(const char* name)
+{
+    return module::unload(name) ? CU_OK : CU_ERR_INVALID;
 }
 
 CuU64 api_alloc_frame()
@@ -439,6 +458,10 @@ bool load_one(const bundle::Entry& entry)
     info.base = module.header->image_base;
     info.capabilities = module.capability_mask;
     info.started = true;
+    info.descriptor = descriptor;
+    info.blob = nullptr;
+    info.blob_size = 0;
+    g_views[g_module_count] = module;
     g_module_count++;
 
     if (strcmp(module.name, "cu.memory") == 0) {
@@ -503,6 +526,45 @@ bool initialize()
     g_api.module_name = api_module_name;
     g_api.service_count = api_service_count;
     g_api.service_name = api_service_name;
+    g_api.thread_create = module_api::module_thread_create;
+    g_api.thread_yield = module_api::module_thread_yield;
+    g_api.thread_sleep = module_api::module_thread_sleep;
+    g_api.thread_exit = module_api::module_thread_exit;
+    g_api.thread_current = module_api::module_thread_current;
+    g_api.thread_count = module_api::module_thread_count;
+    g_api.thread_state = module_api::module_thread_state;
+    g_api.thread_terminate = module_api::module_thread_terminate;
+    g_api.process_spawn = module_api::module_process_spawn;
+    g_api.process_wait = module_api::module_process_wait;
+    g_api.process_exit_status = module_api::module_process_exit_status;
+    g_api.process_kill = module_api::module_process_kill;
+    g_api.process_current = module_api::module_process_current;
+    g_api.net_open = module_api::module_net_open;
+    g_api.net_close = module_api::module_net_close;
+    g_api.net_send = module_api::module_net_send;
+    g_api.net_receive = module_api::module_net_receive;
+    g_api.net_ping = module_api::module_net_ping;
+    g_api.net_local_ipv4 = module_api::module_net_local_ipv4;
+    g_api.net_links = module_api::module_net_links;
+    g_api.net_configure = module_api::module_net_configure;
+    g_api.disk_count = module_api::module_disk_count;
+    g_api.disk_info = module_api::module_disk_info;
+    g_api.disk_read = module_api::module_disk_read;
+    g_api.disk_write = module_api::module_disk_write;
+    g_api.fs_stat = module_api::module_fs_stat;
+    g_api.fs_list = module_api::module_fs_list;
+    g_api.fs_mkdir = module_api::module_fs_mkdir;
+    g_api.fs_remove = module_api::module_fs_remove;
+    g_api.fs_rename = module_api::module_fs_rename;
+    g_api.fs_truncate = module_api::module_fs_truncate;
+    g_api.fs_volume_count = module_api::module_fs_volume_count;
+    g_api.fs_volume_info = module_api::module_fs_volume_info;
+    g_api.device_count = module_api::module_device_count;
+    g_api.device_info = module_api::module_device_info;
+    g_api.test_register = module_api::module_test_register;
+    g_api.test_run_all = module_api::module_test_run_all;
+    g_api.module_load = api_module_load;
+    g_api.module_unload = api_module_unload;
     for (usize index = 0; index < sizeof(g_api.reserved) / sizeof(g_api.reserved[0]);
          ++index) {
         g_api.reserved[index] = nullptr;
@@ -519,6 +581,173 @@ bool initialize()
         }
     }
     return all_required;
+}
+
+bool load_file(const char* path)
+{
+    if (path == nullptr) {
+        return false;
+    }
+    File file(File::DiskFile, path);
+    if (!file.open()) {
+        return false;
+    }
+    const usize size = file.size();
+    if (size == 0 || size > 8 * 1024 * 1024) {
+        file.close();
+        return false;
+    }
+    u8* blob = static_cast<u8*>(heap::allocate(size));
+    if (blob == nullptr) {
+        file.close();
+        return false;
+    }
+    const isize read = file.read(blob, size);
+    file.close();
+    if (read != static_cast<isize>(size)) {
+        heap::deallocate(blob);
+        return false;
+    }
+    cupack::ModuleView module;
+    if (!cupack::parse(blob, size, module)) {
+        console::printf("[module] %s\n", cupack::last_error());
+        heap::deallocate(blob);
+        return false;
+    }
+    for (u32 index = 0; index < g_module_count; ++index) {
+        if (g_modules[index].started && g_modules[index].name != nullptr &&
+            strcmp(g_modules[index].name, module.name) == 0) {
+            heap::deallocate(blob);
+            return false;
+        }
+        if (g_modules[index].started &&
+            g_modules[index].base == module.header->image_base) {
+            heap::deallocate(blob);
+            return false;
+        }
+    }
+    if (g_module_count >= CU_MODULE_SLOT_COUNT || !map_module(module)) {
+        heap::deallocate(blob);
+        return false;
+    }
+
+    g_current_id = g_module_count;
+    g_current_capabilities = module.capability_mask;
+    CuModuleSelf self = {
+        sizeof(CuModuleSelf),
+        g_module_count,
+        module.name,
+        module.header->image_base,
+        module.capability_mask,
+        nullptr,
+    };
+    using EntryPoint = const CuModuleDescriptor* (*)(const CuKernelApi*,
+                                                      CuModuleSelf*);
+    EntryPoint entry_point = reinterpret_cast<EntryPoint>(
+        static_cast<uptr>(module.header->entry_point));
+    const CuModuleDescriptor* descriptor = entry_point(&g_api, &self);
+    if (descriptor == nullptr || !check_descriptor(*descriptor, module) ||
+        (descriptor->init != nullptr &&
+         descriptor->init(&g_api, &self) != CU_OK)) {
+        unmap_module(module);
+        heap::deallocate(blob);
+        return false;
+    }
+    if (descriptor->start != nullptr && descriptor->start() != CU_OK) {
+        if (descriptor->stop != nullptr) {
+            descriptor->stop();
+        }
+        if (descriptor->deinit != nullptr) {
+            descriptor->deinit();
+        }
+        remove_services_for_module(g_current_id);
+        unmap_module(module);
+        heap::deallocate(blob);
+        return false;
+    }
+
+    Info& info = g_modules[g_module_count];
+    info.id = g_module_count;
+    info.name = module.name;
+    info.version = module.version;
+    info.slot = module.header->image_base >= CU_MODULE_SLOT_BASE
+                    ? static_cast<u32>(
+                          (module.header->image_base - CU_MODULE_SLOT_BASE) /
+                          CU_MODULE_SLOT_SIZE)
+                    : 0;
+    info.base = module.header->image_base;
+    info.capabilities = module.capability_mask;
+    info.started = true;
+    info.descriptor = descriptor;
+    info.blob = blob;
+    info.blob_size = size;
+    g_views[g_module_count] = module;
+    g_module_count++;
+
+    if (strcmp(module.name, "cu.memory") == 0) {
+        CuService service = {};
+        if (api_service_lookup("cu.memory", CU_ABI_MAJOR, CU_ABI_MINOR,
+                               &service) == CU_OK) {
+            heap::bind_service(service.vtable);
+        }
+    }
+    return true;
+}
+
+bool unload(const char* name)
+{
+    if (name == nullptr || strcmp(name, "cu.memory") == 0) {
+        return false;
+    }
+    int index = -1;
+    for (u32 scan = 0; scan < g_module_count; ++scan) {
+        if (g_modules[scan].started && g_modules[scan].name != nullptr &&
+            strcmp(g_modules[scan].name, name) == 0) {
+            index = static_cast<int>(scan);
+            break;
+        }
+    }
+    if (index < 0) {
+        return false;
+    }
+    Info& info = g_modules[index];
+    const CuModuleDescriptor* descriptor =
+        static_cast<const CuModuleDescriptor*>(info.descriptor);
+    if (descriptor != nullptr) {
+        if (descriptor->stop != nullptr) {
+            descriptor->stop();
+        }
+        if (descriptor->deinit != nullptr) {
+            descriptor->deinit();
+        }
+    }
+    remove_services_for_module(info.id);
+    (void)module_api::module_test_unregister(name);
+    unmap_module(g_views[index]);
+    if (info.blob != nullptr) {
+        heap::deallocate(info.blob);
+    }
+    for (u32 move = static_cast<u32>(index); move + 1 < g_module_count;
+         ++move) {
+        g_modules[move] = g_modules[move + 1];
+        g_views[move] = g_views[move + 1];
+    }
+    --g_module_count;
+    for (u32 service = 0; service < g_service_count; ++service) {
+        if (g_services[service].owner_module > static_cast<u32>(index)) {
+            --g_services[service].owner_module;
+        }
+    }
+    return true;
+}
+
+bool lookup_service(const char* name, CuService& out)
+{
+    if (name == nullptr) {
+        return false;
+    }
+    return api_service_lookup(name, CU_ABI_MAJOR, CU_ABI_MINOR, &out) ==
+           CU_OK;
 }
 
 u32 count()

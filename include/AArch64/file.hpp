@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fat32.hpp"
+#include "fs.hpp"
 #include "types.hpp"
 
 namespace cu {
@@ -39,8 +39,8 @@ private:
     usize m_kind;
     char* m_name;
     bool m_open;
-    fat32::Entry m_entry;
-    fat32::Location m_location;
+    fs::Entry m_entry;
+    fs::Location m_location;
     usize m_offset;
 };
 
