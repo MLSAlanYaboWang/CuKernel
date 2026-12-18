@@ -41,6 +41,11 @@ MAP = BINARY / "CuKernel.map"
 UEFI_BUILD = BUILD / "uefi"
 UEFI_BINARY = DIST / "UEFI"
 UEFI_APP = UEFI_BINARY / "BOOTX64.EFI"
+UEFI_AARCH64_BUILD = BUILD / "uefi-aarch64"
+UEFI_AARCH64_APP = UEFI_BINARY / "BOOTAA64.EFI"
+AARCH64_ESP = UEFI_AARCH64_BUILD / "esp.img"
+AARCH64_ESP_SUPER = UEFI_AARCH64_BUILD / "esp-eltorito.img"
+ISO_UEFI_AARCH64 = DIST / "ISO" / "UEFI" / "CuKernel-aarch64.iso"
 ESP_IMAGE = UEFI_BUILD / "esp.img"
 ESP_SUPER_IMAGE = UEFI_BUILD / "esp-eltorito.img"
 ESP_COPY = UEFI_BINARY / "CuKernel-esp.img"
@@ -81,6 +86,11 @@ COMMON_SOURCES = (
     "common/cupack.cpp",
     "common/bundle.cpp",
     "common/poformat.cpp",
+    "cufont.cpp",
+    "cufont_ttf.cpp",
+    "gui.cpp",
+    "cuic.cpp",
+    "driver.cpp",
 )
 AMD64_SOURCES = (
     "heap_shim.cpp",
@@ -89,7 +99,7 @@ AMD64_SOURCES = (
     "console.cpp",
     "framebuffer.cpp",
     "gdt.cpp",
-    "gui.cpp",
+    "gui_platform.cpp",
     "idt.cpp",
     "interrupts.cpp",
     "kernel.cpp",
@@ -123,8 +133,9 @@ AARCH64_SOURCES = (
     "boot.cpp",
     "console.cpp",
     "dtb.cpp",
+    "framebuffer.cpp",
     "gic.cpp",
-    "gui.cpp",
+    "gui_platform.cpp",
     "heap.cpp",
     "kernel.cpp",
     "keyboard.cpp",
@@ -156,6 +167,28 @@ MAX_STAGE2_BYTES = STAGE2_SECTORS * 512
 MAX_STAGE2_RESIDENT_BYTES = 0x6000
 MAX_KERNEL_BYTES = 480 * 1024
 MIN_DISK_BYTES = 1474560
+
+UEFI_AARCH64_CPPFLAGS = [
+    "--target=aarch64-unknown-windows",
+    "-std=c++20",
+    "-O2",
+    "-ffreestanding",
+    "-nostdinc++",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fno-threadsafe-statics",
+    "-fno-stack-protector",
+    "-fno-builtin",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-mgeneral-regs-only",
+    "-mno-outline-atomics",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Werror",
+    "-D__CUKERNEL_UEFI__",
+]
 
 UEFI_CPPFLAGS = [
     "--target=x86_64-unknown-windows",
@@ -361,7 +394,7 @@ def prepare_data_disk() -> None:
 def prepare_directories(architecture: str) -> None:
     if BUILD.exists():
         for entry in BUILD.iterdir():
-            if entry.name == DATA_IMAGE.name:
+            if entry.name == DATA_IMAGE.name or entry.name.startswith("obj-"):
                 continue
             if entry.is_dir():
                 shutil.rmtree(entry)
@@ -637,9 +670,10 @@ def write_disk_image(stage1: bytes, stage2: bytes, kernel: bytes) -> None:
 
 
 def build_uefi_fat_image(
-    efi_bytes: bytes, path: Path, partitioned: bool = True
+    efi_bytes: bytes, path: Path, partitioned: bool = True,
+    efi_name: str = "BOOTX64.EFI",
 ) -> None:
-    """Write a FAT16 EFI System Partition containing BOOTX64.EFI.
+    """Write a FAT16 EFI System Partition containing one boot application.
 
     The partitioned form is used for direct disk boot. El Torito EFI images
     conventionally start with the FAT boot sector at offset zero, so the ISO
@@ -741,7 +775,7 @@ def build_uefi_fat_image(
         [
             directory_entry(".", 0x10, boot_directory_cluster, 0),
             directory_entry("..", 0x10, efi_directory_cluster, 0),
-            directory_entry("BOOTX64.EFI", 0x20, file_cluster, len(efi_bytes)),
+            directory_entry(efi_name, 0x20, file_cluster, len(efi_bytes)),
         ]
     )
 
@@ -819,6 +853,7 @@ def build_iso9660(
     volume_id: str,
     boot_label: str,
     efi_image: bytes | None = None,
+    efi_name: str = "BOOTX64.EFI",
 ) -> None:
     """Write an ISO9660 image with one El Torito boot entry.
 
@@ -917,7 +952,8 @@ def build_iso9660(
     )
     efi_file_record = (
         directory_record(
-            b"BOOTX64.EFI;1", efi_data_lba, len(efi_image), False
+            (efi_name.upper() + ";1").encode("ascii"), efi_data_lba,
+            len(efi_image), False
         )
         if efi_image is not None
         else b""
@@ -1045,6 +1081,12 @@ def build_iso9660(
     path.write_bytes(disk)
 
 
+def build_vmdk(raw: Path, output: Path) -> None:
+    """Wrap a bootable FAT/ESP raw image in a VMware VMDK descriptor."""
+    script = ROOT / "tools" / "images" / "make_vmdk.py"
+    run([sys.executable, str(script), str(raw), "-o", str(output)])
+
+
 def build_uefi(cxx: Path, nasm: Path, lld_link: Path) -> None:
     log("building UEFI loader")
     flat_kernel = BUILD / "CuKernel.bin"
@@ -1119,6 +1161,7 @@ def build_uefi(cxx: Path, nasm: Path, lld_link: Path) -> None:
     build_uefi_fat_image(efi_bytes, ESP_IMAGE, partitioned=True)
     build_uefi_fat_image(efi_bytes, ESP_SUPER_IMAGE, partitioned=False)
     shutil.copyfile(ESP_IMAGE, ESP_COPY)
+    build_vmdk(ESP_IMAGE, UEFI_BINARY / "CuKernel-esp.vmdk")
     build_iso9660(
         ISO_UEFI,
         ESP_SUPER_IMAGE.read_bytes(),
@@ -1167,6 +1210,8 @@ def build_aarch64_image(objcopy: Path) -> bytes:
 
 def build(architecture: str = "amd64",
           modules_path: Path | None = None) -> None:
+    global OBJ
+    OBJ = BUILD / ("obj-" + architecture)
     tool_paths = tools()
     log(f"arch   : {architecture}")
     log(f"clang++: {tool_paths['cxx']}")
@@ -1180,6 +1225,13 @@ def build(architecture: str = "amd64",
     bundle_objects: list[Path] = []
     if modules_path is not None:
         build_module_bundle(modules_path, architecture)
+        installer = MODULES_OUT / "modules" / "CuInstaller.cukm"
+        if installer.is_file():
+            target = DIST / "installer" / (
+                "CuInstaller.cukm" if architecture == "amd64"
+                else "CuInstaller-aarch64.cukm")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(installer, target)
     else:
         MODULE_BUNDLE.write_bytes(b"")
     bundle_objects.append(assemble_bundle(tool_paths, architecture))
@@ -1200,6 +1252,7 @@ def build(architecture: str = "amd64",
         print(f"  kernel      : {len(payload)} bytes at +0x{AARCH64_TEXT_OFFSET:x}")
         print(f"  map         : {AARCH64_MAP}")
         print()
+        build_aarch64_uefi(tool_paths["cxx"], tool_paths["lld_link"], payload)
         return
 
     kernel = flatten_kernel(tool_paths["objcopy"])
@@ -1224,6 +1277,71 @@ def build(architecture: str = "amd64",
     print()
 
     build_uefi(tool_paths["cxx"], tool_paths["nasm"], tool_paths["lld_link"])
+
+    log("building CuDesktop package")
+    run([sys.executable, str(ROOT / "tools" / "cudesktop" / "build.py")])
+
+
+def build_aarch64_uefi(cxx: Path, lld_link: Path, payload: bytes) -> None:
+    """Build BOOTAA64.EFI, its ESP, and an El Torito UEFI ISO."""
+    log("building AArch64 UEFI loader")
+    UEFI_AARCH64_BUILD.mkdir(parents=True, exist_ok=True)
+    UEFI_BINARY.mkdir(parents=True, exist_ok=True)
+    blob_bytes = UEFI_AARCH64_BUILD / "CuKernel-aarch64.bin"
+    blob_bytes.write_bytes(payload)
+    blob_asm = UEFI_AARCH64_BUILD / "kernel_blob.S"
+    blob_asm.write_text(
+        '    .section .rdata,"dr"\n'
+        "    .global cu_kernel_blob_start\n"
+        "    .global cu_kernel_blob_end\n"
+        "cu_kernel_blob_start:\n"
+        f'    .incbin "{blob_bytes.resolve().as_posix()}"\n'
+        "cu_kernel_blob_end:\n",
+        encoding="ascii",
+    )
+    loader_obj = UEFI_AARCH64_BUILD / "loader.obj"
+    entry_obj = UEFI_AARCH64_BUILD / "entry.obj"
+    blob_obj = UEFI_AARCH64_BUILD / "kernel_blob.obj"
+
+    log("C++ AArch64 UEFI loader")
+    run([
+        str(cxx), *UEFI_AARCH64_CPPFLAGS, "-c",
+        str(UEFI_BOOT / "aarch64_loader.cpp"), "-o", str(loader_obj),
+    ])
+    log("assembling AArch64 UEFI entry")
+    run([
+        str(cxx), "--target=aarch64-unknown-windows", "-c",
+        str(UEFI_BOOT / "aarch64_entry.S"), "-o", str(entry_obj),
+    ])
+    log("assembling AArch64 kernel blob")
+    run([
+        str(cxx), "--target=aarch64-unknown-windows", "-c", str(blob_asm),
+        "-o", str(blob_obj),
+    ])
+    log("linking AArch64 UEFI application")
+    run([
+        str(lld_link), "-subsystem:efi_application", "-entry:efi_main",
+        "-nodefaultlib", "-machine:arm64", "-out:" + str(UEFI_AARCH64_APP),
+        str(loader_obj), str(entry_obj), str(blob_obj),
+    ])
+
+    efi_bytes = UEFI_AARCH64_APP.read_bytes()
+    build_uefi_fat_image(efi_bytes, AARCH64_ESP, partitioned=True,
+                         efi_name="BOOTAA64.EFI")
+    build_uefi_fat_image(efi_bytes, AARCH64_ESP_SUPER, partitioned=False,
+                         efi_name="BOOTAA64.EFI")
+    shutil.copyfile(AARCH64_ESP, UEFI_BINARY / "CuKernel-aarch64-esp.img")
+    build_vmdk(AARCH64_ESP, UEFI_BINARY / "CuKernel-aarch64-esp.vmdk")
+    build_iso9660(
+        ISO_UEFI_AARCH64, AARCH64_ESP_SUPER.read_bytes(), 0xEF, 0x00,
+        "CUKERNEL_AA64", "CuKernel AArch64 UEFI",
+        efi_image=efi_bytes, efi_name="BOOTAA64.EFI")
+
+    print()
+    print(f"  AArch64 EFI : {UEFI_AARCH64_APP}")
+    print(f"  AArch64 ESP : {AARCH64_ESP}")
+    print(f"  AArch64 ISO : {ISO_UEFI_AARCH64}")
+    print()
 
 
 def qemu_command(
@@ -1274,54 +1392,56 @@ def run_qemu() -> int:
 
 
 SMOKE_COMMANDS = (
-    b"help\n",
-    b"info\n",
-    b"modules\n",
-    b"mem\n",
-    b"vm\n",
-    b"heap\n",
-    b"ticks\n",
-    b"format disk1\n",
-    b'mkdir "/disk1/Hello Directory"\n',
-    b'mkfile "/disk1/Hello File.txt"\n',
-    b"disktest\n",
-    b"write /disk1/note.txt hard disk writes work\n",
-    b"cat /disk1/note.txt\n",
+    b"Help\n",
+    b"Info\n",
+    b"Modules\n",
+    b"Drivers\n",
+    b"Mem\n",
+    b"Vm\n",
+    b"Heap\n",
+    b"Ticks\n",
+    b"Format disk1\n",
+    b'Mkdir "/disk1/Hello Directory"\n',
+    b'MkFile "/disk1/Hello File.txt"\n',
+    b"DiskTest\n",
+    b"Write /disk1/note.txt hard disk writes work\n",
+    b"Cat /disk1/note.txt\n",
     b"ListDirectories /disk1\n",
     b"ListFiles /disk1\n",
     b"FileSystemTree /disk1\n",
-    b'rmfile "/disk1/Hello File.txt"\n',
-    b"rmfile /disk1/note.txt\n",
-    b'rmdir "/disk1/Hello Directory"\n',
+    b'RmFile "/disk1/Hello File.txt"\n',
+    b"RmFile /disk1/note.txt\n",
+    b'Rmdir "/disk1/Hello Directory"\n',
     b"ListDirectories /disk1\n",
     b"ListFiles /disk1\n",
     b"FileSystemTree /disk1\n",
-    b"write ... cache smoke\n",
-    b"cat ...\n",
-    b"append ... tail\n",
-    b"cat ...\n",
-    b"modtest\n",
+    b"Write ... cache smoke\n",
+    b"Cat ...\n",
+    b"Append ... tail\n",
+    b"Cat ...\n",
+    b"ModTest\n",
 )
 RELOAD_COMMANDS = (
     b"Echo before reload\n",
-    b"mem\n",
+    b"Mem\n",
 )
 PROMPT = b"CuShell ready"
 IDLE = b"[idle]"
 
 BIOS_REQUIREMENTS = [
-    "CuKernel 1.1.0",
+    "CuKernel 2026Y12M",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
     "table frames :",
     "kernel virtual: 0xffffffff80100000 -> 0x100000",
-    "[ok] modules: 20",
+    "[ok] modules: 21",
     "cu.log 1.1.0 slot=0",
     "cu.memory 1.1.0 slot=1",
     "cu.test 1.1.0 slot=18",
     "cu.hello 0.1.0 slot=19",
+    "cu.driver 1.2.0 slot=20",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1332,7 +1452,8 @@ BIOS_REQUIREMENTS = [
     "disk self-test: truncate verified",
     "disk self-test: extend verified",
     "disk self-test: PASS",
-    "module self-tests: 19 passed, 0 failed",
+    "module self-tests: 20 passed, 0 failed",
+    "no CuDv driver packages found",
     "wrote 21 bytes to /disk1/note.txt",
     "hard disk writes work",
     "Hello Directory",
@@ -1354,16 +1475,17 @@ AHCI_REQUIREMENTS = BIOS_REQUIREMENTS + [
 UEFI_REQUIREMENTS = [
     "CuKernel UEFI loader",
     "framebuffer:",
-    "CuKernel 1.1.0",
+    "CuKernel 2026Y12M",
     "Interrupts enabled",
     "Echo <text>",
     "higher half",
     "firmware map",
-    "[ok] modules: 20",
+    "[ok] modules: 21",
     "cu.log 1.1.0 slot=0",
     "cu.memory 1.1.0 slot=1",
     "cu.test 1.1.0 slot=18",
     "cu.hello 0.1.0 slot=19",
+    "cu.driver 1.2.0 slot=20",
     "kernel heap:",
     "heap base   :",
     "formatted and mounted /disk1",
@@ -1374,7 +1496,8 @@ UEFI_REQUIREMENTS = [
     "disk self-test: truncate verified",
     "disk self-test: extend verified",
     "disk self-test: PASS",
-    "module self-tests: 19 passed, 0 failed",
+    "module self-tests: 20 passed, 0 failed",
+    "no CuDv driver packages found",
     "wrote 21 bytes to /disk1/note.txt",
     "hard disk writes work",
     "Hello Directory",
@@ -1481,7 +1604,7 @@ def serial_smoke_test(
                 else:
                     with output_lock:
                         start = len(output)
-                    send(b"mem\nWait\n")
+                    send(b"Mem\nWait\n")
                     if not wait_marker(IDLE, start, 30.0):
                         failure = "no idle after post-reload memory query"
     except (BrokenPipeError, OSError) as error:
@@ -1858,7 +1981,7 @@ def test_uefi_iso() -> int:
 
 
 AARCH64_REQUIREMENTS = [
-    "CuKernel 1.1.0",
+    "CuKernel 2026Y12M",
     "64-bit AArch64 kernel",
     "exception vectors",
     "Interrupts enabled",
@@ -1876,7 +1999,8 @@ AARCH64_REQUIREMENTS = [
     "disk self-test: truncate verified",
     "disk self-test: extend verified",
     "disk self-test: PASS",
-    "module self-tests: 19 passed, 0 failed",
+    "module self-tests: 20 passed, 0 failed",
+    "no CuDv driver packages found",
     "wrote 21 bytes to /disk1/note.txt",
     "hard disk writes work",
     "Hello Directory",
@@ -1956,6 +2080,72 @@ def test_aarch64() -> int:
     )
 
 
+def find_aarch64_uefi_firmware() -> Path | None:
+    override = os.environ.get("AAVMF_CODE")
+    if override:
+        path = Path(override)
+        return path if path.is_file() else None
+    for candidate in (
+        ROOT / "tools" / "vendor" / "QEMU" / "qemu-aarch64" / "share" /
+        "edk2-aarch64-code.fd",
+        ROOT / "tools" / "vendor" / "QEMU" / "share" /
+        "edk2-aarch64-code.fd",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def aarch64_uefi_qemu_command(qemu: Path, firmware: Path,
+                              headless: bool = True,
+                              stop_on_reset: bool = False) -> list[str]:
+    command = [
+        str(qemu),
+        "-machine", "virt,gic-version=2",
+        "-cpu", "cortex-a57",
+        "-accel", "tcg,thread=single",
+        "-m", "256M",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}",
+        "-drive", f"if=none,id=esp,file={AARCH64_ESP},format=raw",
+        "-device", "virtio-blk-device,drive=esp",
+        "-drive", f"if=none,id=data0,file={DATA_IMAGE},format=raw",
+        "-device", "virtio-blk-device,drive=data0",
+        "-device", "ramfb",
+        "-net", "none",
+        "-serial", "stdio",
+        "-monitor", "none",
+    ]
+    if headless:
+        command.extend(["-display", "none"])
+    if stop_on_reset:
+        command.append("-no-reboot")
+    return command
+
+
+def test_uefi_aarch64() -> int:
+    qemu = find_qemu_aarch64()
+    firmware = find_aarch64_uefi_firmware()
+    if qemu is None or firmware is None:
+        print(
+            "QEMU AArch64 or edk2-aarch64-code.fd was not found. "
+            "Set QEMU_AARCH64 and AAVMF_CODE."
+        )
+        return 1
+    print(f"[qemu] {qemu} (AArch64 UEFI)")
+    requirements = AARCH64_REQUIREMENTS + [
+        "CuKernel AArch64 UEFI loader",
+        "framebuffer:",
+        "entering kernel at",
+    ]
+    return serial_smoke_test(
+        aarch64_uefi_qemu_command(qemu, firmware, headless=True,
+                                  stop_on_reset=True),
+        "aarch64-uefi",
+        30.0,
+        requirements,
+    )
+
+
 def clean() -> None:
     if BUILD.exists():
         shutil.rmtree(BUILD)
@@ -1970,6 +2160,18 @@ def clean() -> None:
         AARCH64_ELF,
         AARCH64_MAP,
         AARCH64_IMAGE,
+        UEFI_AARCH64_APP,
+        UEFI_BINARY / "CuKernel-aarch64-esp.img",
+        UEFI_BINARY / "CuKernel-esp.vmdk",
+        UEFI_BINARY / "CuKernel-esp-flat.vmdk",
+        UEFI_BINARY / "CuKernel-aarch64-esp.vmdk",
+        UEFI_BINARY / "CuKernel-aarch64-esp-flat.vmdk",
+        ISO_UEFI_AARCH64,
+        AARCH64_ESP,
+        AARCH64_ESP_SUPER,
+        DIST / "desktop" / "cudesktop.cukm",
+        DIST / "installer" / "CuInstaller.cukm",
+        DIST / "installer" / "CuInstaller-aarch64.cukm",
     ):
         if path.exists():
             path.unlink()
@@ -2004,6 +2206,11 @@ def main() -> int:
         "--test-uefi",
         action="store_true",
         help="build then run the UEFI smoke tests (ESP image and ISO)",
+    )
+    parser.add_argument(
+        "--test-uefi-aarch64",
+        action="store_true",
+        help="build then run the AArch64 UEFI smoke test",
     )
     parser.add_argument(
         "--test-reload",
@@ -2046,9 +2253,12 @@ def main() -> int:
         status = 0
         if arguments.test:
             status = test_aarch64()
+        if status == 0 and arguments.test_uefi_aarch64:
+            status = test_uefi_aarch64()
         if status == 0 and arguments.test_reload:
             status = test_reload_aarch64()
-        if arguments.test or arguments.test_reload:
+        if (arguments.test or arguments.test_uefi_aarch64 or
+                arguments.test_reload):
             return status
         if arguments.run:
             return run_aarch64_qemu()

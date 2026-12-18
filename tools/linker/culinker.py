@@ -26,7 +26,7 @@ import os
 import struct
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,9 +56,11 @@ TOOL_ID = "culinker/1.0"
 # ---------------------------------------------------------------------------
 
 MAGIC_CUEX = b"CUEX\x00\x00\x00\x00"
+MAGIC_CUDL = b"CUDL\x00\x00\x00\x00"
 MAGIC_CUMF = 0x464D5543  # 'CUMF'
 
 KIND_CUEX = 1
+KIND_CUDL = 2
 FORMAT_VERSION = 1
 MAGIC_SIZE = 64
 MANIFEST_HEADER_SIZE = 96
@@ -659,6 +661,26 @@ class RelocRecord:
     segment: int
     offset: int
     addend: int
+    symbol: int = 0xFFFFFFFF
+
+
+@dataclass
+class ImportRecord:
+    name: str
+    library: str | None
+    weak: bool
+
+
+@dataclass
+class ExportRecord:
+    name: str
+    symbol: int
+
+
+@dataclass
+class DependencyRecord:
+    soname: str
+    weak: bool
 
 
 @dataclass
@@ -672,6 +694,11 @@ class LinkedImage:
     image_base: int
     pie: bool
     build_id: int
+    kind: int = KIND_CUEX
+    soname: str | None = None
+    imports: list[ImportRecord] = field(default_factory=list)
+    exports: list[ExportRecord] = field(default_factory=list)
+    dependencies: list[DependencyRecord] = field(default_factory=list)
     arch: int = ARCH_ANY
     sys: int = SYS_ABI_ANY
 
@@ -684,6 +711,10 @@ class LinkConfig:
     defsyms: dict[str, int]
     build_id: int | None = None
     allow_kernel_addresses: bool = False
+    dynamic: bool = False
+    allow_undefined: bool = False
+    soname: str | None = None
+    needed: list[str] = field(default_factory=list)
 
 
 class StringTable:
@@ -798,6 +829,27 @@ def _collect_globals(
                 # existing strong beats candidate weak; weak vs weak keeps first
 
     return defs, commons, local_commons
+
+
+def _collect_undefined(
+    objects: list[ObjectFile],
+) -> dict[str, Symbol]:
+    """Return the first undefined global/weak symbol for each name."""
+    undefined: dict[str, Symbol] = {}
+    for obj in objects:
+        for symbols in obj.symtabs.values():
+            for sym in symbols:
+                if sym.shndx != SHN_UNDEF or sym.bind == STB_LOCAL:
+                    continue
+                if sym.typ in (STT_FILE, STT_SECTION):
+                    continue
+                if not sym.name:
+                    continue
+                existing = undefined.get(sym.name)
+                if existing is None or (
+                        existing.bind == STB_WEAK and sym.bind == STB_GLOBAL):
+                    undefined[sym.name] = sym
+    return undefined
 
 
 def _layout_segments(
@@ -1081,6 +1133,8 @@ def _apply_relocations(
     segments: list[Segment],
     defs: dict[str, GlobalDef],
     defsyms: dict[str, tuple[int, bool]],
+    undefined: dict[str, Symbol],
+    symbol_index: dict[str, int],
     config: LinkConfig,
 ) -> list[RelocRecord]:
     records: list[RelocRecord] = []
@@ -1131,6 +1185,32 @@ def _apply_relocations(
             seg = segments[target.out_segment]
             field_offset = target.out_offset + reloc.offset
             place = target.out_vaddr + reloc.offset
+            sym = obj.symbol(reloc.symtab_index, reloc.sym_index)
+            if (config.allow_undefined and sym.bind != STB_LOCAL and
+                    sym.name in undefined and sym.name not in defs and
+                    sym.name not in defsyms):
+                record_type = {
+                    R_X86_64_64: REL_ABS64,
+                    R_X86_64_PC32: REL_PC32,
+                    R_X86_64_PLT32: REL_PLT32,
+                }.get(reloc.rtype)
+                if record_type is None:
+                    raise LinkError(
+                        f"{obj.path.name}: dynamic relocation "
+                        f"{RELOC_NAMES.get(reloc.rtype, reloc.rtype)} against "
+                        f"undefined symbol {sym.name!r} is not supported; "
+                        "compile with -fPIC and use 64-bit or PC-relative "
+                        "references")
+                records.append(RelocRecord(
+                    rtype=record_type,
+                    segment=target.out_segment,
+                    offset=field_offset,
+                    addend=reloc.addend,
+                    symbol=symbol_index[sym.name],
+                ))
+                struct.pack_into("<Q" if width == 8 else "<I", seg.data,
+                                 field_offset, 0)
+                continue
             sym_value, sym_absolute = _resolve_global_symbol(obj, reloc, defs, defsyms)
             addend = reloc.addend
             if len(seg.data) < field_offset + width:
@@ -1269,7 +1349,10 @@ def _find_entry_symbol(
     return sec.out_segment, sec.out_offset + sym.value, name
 
 
-def _build_manifest_symbols(defs: dict[str, GlobalDef]) -> list[ManifestSymbol]:
+def _build_manifest_symbols(
+    defs: dict[str, GlobalDef],
+    undefined: dict[str, Symbol] | None = None,
+) -> list[ManifestSymbol]:
     symbols: list[ManifestSymbol] = []
     for name, gd in defs.items():
         if gd.out_segment is None:
@@ -1289,6 +1372,23 @@ def _build_manifest_symbols(defs: dict[str, GlobalDef]) -> list[ManifestSymbol]:
             segment=gd.out_segment,
             value=gd.out_value,
             size=gd.sym.size,
+        ))
+    for name, sym in (undefined or {}).items():
+        if name in defs:
+            continue
+        flags = SYM_GLOBAL
+        if sym.bind == STB_WEAK:
+            flags = SYM_WEAK
+        if sym.typ == STT_FUNC:
+            flags |= SYM_FUNC
+        elif sym.typ == STT_OBJECT:
+            flags |= SYM_OBJECT
+        symbols.append(ManifestSymbol(
+            name=name,
+            flags=flags,
+            segment=0xFFFFFFFF,
+            value=0,
+            size=0,
         ))
     symbols.sort(key=lambda item: (item.name.encode("utf-8"), item.segment, item.value))
     return symbols
@@ -1336,37 +1436,63 @@ def link_objects(objects: list[ObjectFile], config: LinkConfig) -> LinkedImage:
                 break
             except LinkError:
                 continue
-        if entry_segment < 0:
+        if entry_segment < 0 and not config.dynamic:
             raise LinkError(
                 "no entry symbol found (tried _start, main, kernel_entry); "
                 "pass --entry SYMBOL"
             )
 
-    entry_seg = segments[entry_segment]
-    if not (entry_seg.flags & SEG_X):
-        raise LinkError(
-            f"entry symbol {entry_name!r} is in {entry_seg.name}, which is not "
-            "executable"
-        )
-    if entry_offset >= entry_seg.mem_size:
-        raise LinkError(
-            f"entry symbol {entry_name!r} lies outside {entry_seg.name}"
-        )
+    if entry_segment >= 0:
+        entry_seg = segments[entry_segment]
+        if not (entry_seg.flags & SEG_X):
+            raise LinkError(
+                f"entry symbol {entry_name!r} is in {entry_seg.name}, which "
+                "is not executable"
+            )
+        if entry_offset >= entry_seg.mem_size:
+            raise LinkError(
+                f"entry symbol {entry_name!r} lies outside {entry_seg.name}"
+            )
 
-    relocs = _apply_relocations(objects, segments, defs, defsyms, config)
-    symbols = _build_manifest_symbols(defs)
+    undefined = (_collect_undefined(objects)
+                 if (config.dynamic or config.allow_undefined) else {})
+    symbols = _build_manifest_symbols(defs, undefined)
+    symbol_index = {symbol.name: index
+                    for index, symbol in enumerate(symbols)}
+
+    relocs = _apply_relocations(objects, segments, defs, defsyms, undefined,
+                                symbol_index, config)
+
+    imports = [
+        ImportRecord(name=name,
+                     library=None,
+                     weak=undefined[name].bind == STB_WEAK)
+        for name in sorted(undefined) if name not in defs
+    ]
+    exports = [
+        ExportRecord(name=name, symbol=symbol_index[name])
+        for name in sorted(defs)
+        if not defs[name].absolute and name in symbol_index
+    ]
+    dependencies = [DependencyRecord(soname=name, weak=False)
+                    for name in config.needed]
     build_id = _compute_build_id(segments, symbols, config, config.build_id)
 
     return LinkedImage(
         segments=segments,
         symbols=symbols,
         relocs=relocs,
-        entry_segment=entry_segment,
-        entry_offset=entry_offset,
+        entry_segment=entry_segment if entry_segment >= 0 else 0xFFFFFFFF,
+        entry_offset=entry_offset if entry_offset >= 0 else 0,
         entry_name=entry_name,
         image_base=0 if config.pie else config.image_base,
         pie=config.pie,
         build_id=build_id,
+        kind=KIND_CUDL if config.dynamic else KIND_CUEX,
+        soname=config.soname,
+        imports=imports,
+        exports=exports,
+        dependencies=dependencies,
     )
 
 
@@ -1410,13 +1536,53 @@ def _pack_reloc_records(image: LinkedImage) -> bytes:
     output = bytearray()
     for reloc in image.relocs:
         output += struct.pack(
-            "<IIIIQQ",
+            "<IIIIQq",
             reloc.rtype,
-            0xFFFFFFFF,
+            reloc.symbol,
             reloc.segment,
             0,
             reloc.offset,
             reloc.addend,
+        )
+    return bytes(output)
+
+
+def _pack_import_records(image: LinkedImage, strings: StringTable) -> bytes:
+    output = bytearray()
+    for entry in image.imports:
+        library = strings.add(entry.library) if entry.library else 0
+        output += struct.pack(
+            "<IIII",
+            strings.add(entry.name),
+            library,
+            1 if entry.weak else 0,
+            0,
+        )
+    return bytes(output)
+
+
+def _pack_export_records(image: LinkedImage, strings: StringTable) -> bytes:
+    output = bytearray()
+    for entry in image.exports:
+        output += struct.pack(
+            "<IIII",
+            strings.add(entry.name),
+            entry.symbol,
+            0,
+            0,
+        )
+    return bytes(output)
+
+
+def _pack_depend_records(image: LinkedImage, strings: StringTable) -> bytes:
+    output = bytearray()
+    for entry in image.dependencies:
+        output += struct.pack(
+            "<IIII",
+            strings.add(entry.soname),
+            0,
+            1 if entry.weak else 0,
+            0,
         )
     return bytes(output)
 
@@ -1427,21 +1593,24 @@ def _pack_manifest(
     segment_bytes: bytes,
     symbol_bytes: bytes,
     reloc_bytes: bytes,
+    import_bytes: bytes,
+    export_bytes: bytes,
+    depend_bytes: bytes,
 ) -> bytes:
     segment_table = MANIFEST_HEADER_SIZE
     symbol_table = segment_table + len(segment_bytes)
     reloc_table = symbol_table + len(symbol_bytes)
     import_table = reloc_table + len(reloc_bytes)
-    export_table = import_table
-    dep_table = export_table
-    cap_table = dep_table
+    export_table = import_table + len(import_bytes)
+    dep_table = export_table + len(export_bytes)
+    cap_table = dep_table + len(depend_bytes)
     total_size = cap_table
 
     header = struct.pack(
         "<IHH" + "I" * 17 + "4xQII",
         MAGIC_CUMF,
         FORMAT_VERSION,
-        KIND_CUEX,
+        image.kind,
         total_size,
         0,
         len(strings.data),
@@ -1451,11 +1620,11 @@ def _pack_manifest(
         symbol_table,
         len(image.relocs),
         reloc_table,
-        0,
+        len(image.imports),
         import_table,
-        0,
+        len(image.exports),
         export_table,
-        0,
+        len(image.dependencies),
         dep_table,
         0,
         cap_table,
@@ -1468,18 +1637,20 @@ def _pack_manifest(
             f"internal error: CuManifest header is {len(header)} bytes, "
             f"expected {MANIFEST_HEADER_SIZE}"
         )
-    return header + segment_bytes + symbol_bytes + reloc_bytes
+    return (header + segment_bytes + symbol_bytes + reloc_bytes +
+            import_bytes + export_bytes + depend_bytes)
 
 
 def _pack_magic(image: LinkedImage, manifest_size: int,
                 string_size: int) -> bytes:
     flags = MAGIC_FLAG_PIE if image.pie else 0
+    magic = MAGIC_CUDL if image.kind == KIND_CUDL else MAGIC_CUEX
     body = struct.pack(
         "<8sHHHHIIIIQIHHI",
-        MAGIC_CUEX,
+        magic,
         FORMAT_VERSION,
         MAGIC_SIZE,
-        KIND_CUEX,
+        image.kind,
         flags,
         ABI_SYSV_AMD64,
         manifest_size,
@@ -1501,7 +1672,12 @@ def build_cuex(image: LinkedImage) -> tuple[bytes, dict[str, bytes]]:
     segment_bytes = _pack_segment_records(image, strings)
     symbol_bytes = _pack_symbol_records(image, strings)
     reloc_bytes = _pack_reloc_records(image)
-    manifest = _pack_manifest(image, strings, segment_bytes, symbol_bytes, reloc_bytes)
+    import_bytes = _pack_import_records(image, strings)
+    export_bytes = _pack_export_records(image, strings)
+    depend_bytes = _pack_depend_records(image, strings)
+    manifest = _pack_manifest(image, strings, segment_bytes, symbol_bytes,
+                             reloc_bytes, import_bytes, export_bytes,
+                             depend_bytes)
     magic = _pack_magic(image, len(manifest), len(strings.data))
 
     members: dict[str, bytes] = {
@@ -1549,14 +1725,19 @@ def verify_cuex(magic: bytes, manifest: bytes, strings: bytes,
      reserved) = (
         struct.unpack_from("<8sHHHHIIIIQIHHI", magic, 0)
     )
-    if magic_bytes != MAGIC_CUEX:
-        raise LinkError(f"bad CuEx magic {magic_bytes!r}")
+    if kind == KIND_CUEX:
+        expected_magic = MAGIC_CUEX
+    elif kind == KIND_CUDL:
+        expected_magic = MAGIC_CUDL
+    else:
+        raise LinkError(f"CuMagic.kind {kind} is not CuEx or CuDL")
+    if magic_bytes != expected_magic:
+        raise LinkError(
+            f"bad magic {magic_bytes!r} for kind {kind}")
     if version != FORMAT_VERSION:
         raise LinkError(f"unsupported CuMagic version {version}")
     if header_size != MAGIC_SIZE:
         raise LinkError(f"CuMagic.header_size is {header_size}, expected {MAGIC_SIZE}")
-    if kind != KIND_CUEX:
-        raise LinkError(f"CuMagic.kind is {kind}, expected {KIND_CUEX}")
     if flags & ~(MAGIC_FLAG_SIGNED | MAGIC_FLAG_PIE | MAGIC_FLAG_STRIPPED):
         raise LinkError(f"CuMagic has unknown flag bits 0x{flags:x}")
     if abi != ABI_SYSV_AMD64:
@@ -1584,8 +1765,9 @@ def verify_cuex(magic: bytes, manifest: bytes, strings: bytes,
         raise LinkError(f"bad CuManifest magic 0x{manifest_magic:08x}")
     if manifest_version != FORMAT_VERSION:
         raise LinkError(f"unsupported CuManifest version {manifest_version}")
-    if manifest_kind != KIND_CUEX:
-        raise LinkError(f"CuManifest.kind is {manifest_kind}, expected {KIND_CUEX}")
+    if manifest_kind != kind:
+        raise LinkError(
+            f"CuManifest.kind is {manifest_kind}, expected {kind}")
     if total_size != len(manifest):
         raise LinkError("CuManifest.size disagrees with root/manifest length")
     if manifest_flags != 0:
@@ -1596,14 +1778,8 @@ def verify_cuex(magic: bytes, manifest: bytes, strings: bytes,
         raise LinkError("CuManifest.abi must be 1")
     if manifest_reserved != 0:
         raise LinkError("CuManifest.reserved must be zero")
-    if import_count != 0:
-        raise LinkError("static CuEx must not have imports")
-    if export_count != 0:
-        raise LinkError("CuLinker v1 does not emit CuEx exports")
-    if dep_count != 0:
-        raise LinkError("static CuEx must not have dependencies")
     if cap_count != 0:
-        raise LinkError("CuEx capability tables are not implemented")
+        raise LinkError("user capability tables are not implemented")
 
     def check_table(name: str, offset: int, count: int, record_size: int) -> None:
         if offset % 8 != 0:
@@ -1696,6 +1872,12 @@ def verify_cuex(magic: bytes, manifest: bytes, strings: bytes,
             mem_size = segments[segment][3]
             if value > mem_size or size > mem_size - value:
                 raise LinkError(f"symbol {index}: range is outside its segment")
+        elif value != 0 or size != 0:
+            raise LinkError(
+                f"symbol {index}: undefined symbol must have zero value and size")
+
+    if kind == KIND_CUEX and entry_segment == 0xFFFFFFFF:
+        raise LinkError("CuEx must have an entry point")
 
     for index in range(reloc_count):
         off = reloc_table + index * RELOC_RECORD_SIZE
@@ -1749,14 +1931,33 @@ def verify_file(path: Path,
 # ---------------------------------------------------------------------------
 
 
+def _elf_machine(path: Path) -> int | None:
+    try:
+        header = path.read_bytes()[:20]
+    except OSError:
+        return None
+    if len(header) < 20 or header[:4] != ELF_MAGIC:
+        return None
+    return struct.unpack_from("<H", header, 18)[0]
+
+
 def expand_inputs(raw_inputs: list[str]) -> list[Path]:
     paths: list[Path] = []
     for raw in raw_inputs:
         path = Path(raw)
         if path.is_dir():
-            found = sorted(path.rglob("*.o"))
+            found = []
+            for candidate in sorted(path.rglob("*.o")):
+                machine = _elf_machine(candidate)
+                # build/obj is shared by the AMD64 and AArch64 kernel builds;
+                # ignore objects for another architecture when walking a
+                # directory.  An explicitly named object still reports the
+                # precise format error from parse_elf.
+                if machine is not None and machine != EM_X86_64:
+                    continue
+                found.append(candidate)
             if not found:
-                raise LinkError(f"no .o files found under {path}")
+                raise LinkError(f"no x86-64 .o files found under {path}")
             paths.extend(found)
         elif path.is_file():
             paths.append(path)
@@ -1814,12 +2015,20 @@ def write_tree(directory: Path, members: dict[str, bytes],
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
+    if image.entry_segment < len(image.segments):
+        entry_text = (
+            f"entry: {image.entry_name} -> "
+            f"{image.segments[image.entry_segment].name}"
+            f"+0x{image.entry_offset:x}")
+    else:
+        entry_text = "entry: none"
     lines = [
         "CuLinker layout",
+        f"kind: {'CuDL' if image.kind == KIND_CUDL else 'CuEx'}",
+        f"soname: {image.soname or '-'}",
         f"pie: {'yes' if image.pie else 'no'}",
         f"image_base: 0x{image.image_base:x}",
-        f"entry: {image.entry_name} -> {image.segments[image.entry_segment].name}"
-        f"+0x{image.entry_offset:x}",
+        entry_text,
         f"build_id: 0x{image.build_id:016x}",
         "",
     ]
@@ -1906,6 +2115,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit a position-independent image (limited: no 32-bit absolutes)",
     )
     parser.add_argument(
+        "--dynamic", "--cudl", action="store_true", dest="dynamic",
+        help="emit a CuDL dynamic library (implies --pie)",
+    )
+    parser.add_argument(
+        "--soname", metavar="NAME",
+        help="CuDL soname (required with --dynamic)",
+    )
+    parser.add_argument(
+        "--needed", action="append", default=[], metavar="SONAME",
+        help="record a CuDL dependency (repeatable)",
+    )
+    parser.add_argument(
         "--allow-kernel-addresses", action="store_true",
         help="permit non-PIE addresses outside the user canonical range "
              "(kernel-image experiments; strict CuEx loaders reject these)",
@@ -1959,6 +2180,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[culinker] {message}", flush=True)
 
     try:
+        if args.dynamic and args.image_base is not None:
+            raise LinkError("--dynamic and --image-base are mutually exclusive")
+        if args.dynamic:
+            args.pie = True
+            if not args.soname:
+                raise LinkError("--dynamic requires --soname NAME")
+        allow_undefined = args.dynamic or bool(args.needed)
+        if allow_undefined:
+            args.pie = True
         if args.pie and args.image_base is not None:
             raise LinkError("--pie and --image-base are mutually exclusive")
         image_base = 0 if args.pie else (
@@ -1992,6 +2222,10 @@ def main(argv: list[str] | None = None) -> int:
             defsyms=defsyms,
             build_id=build_id,
             allow_kernel_addresses=args.allow_kernel_addresses,
+            dynamic=args.dynamic,
+            allow_undefined=allow_undefined,
+            soname=args.soname,
+            needed=list(args.needed),
         )
 
         inputs = expand_inputs(args.inputs)
@@ -2006,6 +2240,8 @@ def main(argv: list[str] | None = None) -> int:
         blob = pack_mxa(members, timestamp)
 
         output = args.output or default_output(args.inputs)
+        if args.dynamic and args.output is None:
+            output = output.with_suffix(".cudl")
         summary = _write_verified(
             blob,
             output,
@@ -2035,11 +2271,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"  {seg.name}: {permissions} vaddr=0x{seg.vaddr:016x} "
                         f"file=0x{seg.file_size:x} mem=0x{seg.mem_size:x}"
                     )
-            entry_seg = image.segments[image.entry_segment]
-            log(
-                f"entry {image.entry_name} = {entry_seg.name}"
-                f"+0x{image.entry_offset:x}"
-            )
+            if image.entry_segment < len(image.segments):
+                entry_seg = image.segments[image.entry_segment]
+                log(
+                    f"entry {image.entry_name} = {entry_seg.name}"
+                    f"+0x{image.entry_offset:x}"
+                )
+            else:
+                log("entry none (dynamic library)")
             log(f"wrote {output} ({len(blob)} bytes)")
             if summary is not None:
                 log(

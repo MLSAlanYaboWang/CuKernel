@@ -3,6 +3,7 @@
 #include "cpu.hpp"
 #include "fileio.hpp"
 #include "cuformat.hpp"
+#include "driver.hpp"
 #include "fs.hpp"
 #include "file.hpp"
 #include "gui.hpp"
@@ -218,6 +219,7 @@ void command_virtual_memory(JobContext&, const char*);
 void command_heap(JobContext&, const char*);
 void command_uptime(JobContext&, const char*);
 void command_disks(JobContext&, const char*);
+void command_drivers(JobContext&, const char*);
 void command_sector(JobContext&, const char*);
 void command_disk_test(JobContext&, const char*);
 void command_format(JobContext&, const char*);
@@ -253,6 +255,8 @@ void command_process_list(JobContext&, const char*);
 void command_module_tests(JobContext&, const char*);
 void command_load_module(JobContext&, const char*);
 void command_unload_module(JobContext&, const char*);
+void command_load_driver(JobContext&, const char*);
+void command_unload_driver(JobContext&, const char*);
 void command_allocate_memory(JobContext&, const char*);
 void command_free_memory(JobContext&, const char*);
 void command_write_memory(JobContext&, const char*);
@@ -286,54 +290,57 @@ bool run_cucm(JobContext&, const char*, const char*, const char*);
 void execute_line(JobContext&, char*);
 
 const CommandEntry COMMANDS[] = {
-    {"Help", "help", true, command_help},
-    {"CuSh", "cush", true, command_cush},
-    {"CuPackage", "cup", true, command_cup},
-    {"AutoStartup", "autostart", true, command_autostart},
-    {"SystemInfo", "info", false, command_info},
-    {"ListModules", "modules", false, command_list_modules},
-    {"MemoryInfo", "mem", false, command_memory},
-    {"VirtualMemory", "vm", false, command_virtual_memory},
-    {"HeapInfo", "heap", false, command_heap},
-    {"Uptime", "ticks", false, command_uptime},
-    {"DiskInfo", "disks", false, command_disks},
-    {"Sector", "sector", false, command_sector},
-    {"DiskTest", "disktest", true, command_disk_test},
-    {"FormatDisk", "format", true, command_format},
-    {"FormatCuFS", "formatcufs", true, command_format_cufs},
+    {"Help", nullptr, true, command_help},
+    {"CuSh", nullptr, true, command_cush},
+    {"CuPackage", "Cup", true, command_cup},
+    {"AutoStartup", nullptr, true, command_autostart},
+    {"SystemInfo", "Info", false, command_info},
+    {"ListModules", "Modules", false, command_list_modules},
+    {"MemoryInfo", "Mem", false, command_memory},
+    {"VirtualMemory", "Vm", false, command_virtual_memory},
+    {"HeapInfo", "Heap", false, command_heap},
+    {"Uptime", "Ticks", false, command_uptime},
+    {"DiskInfo", "Disks", false, command_disks},
+    {"Drivers", nullptr, false, command_drivers},
+    {"Sector", nullptr, false, command_sector},
+    {"DiskTest", nullptr, true, command_disk_test},
+    {"FormatDisk", "Format", true, command_format},
+    {"FormatCuFS", nullptr, true, command_format_cufs},
     {"ListDirectories", nullptr, true, command_list_directories},
     {"ListFiles", nullptr, true, command_list_files},
     {"FileSystemTree", nullptr, true, command_filesystem_tree},
-    {"CreateDirectory", "mkdir", true, command_create_directory},
-    {"DestroyDirectory", "rmdir", true, command_destroy_directory},
-    {"ChangeWorkDirectory", "cd", true, command_change_directory},
-    {"LockWorkDirectory", "lockdir", false, command_lock_directory},
-    {"UnlockWorkDirectory", "unlockdir", false, command_unlock_directory},
-    {"CreateFile", "mkfile", true, command_create_file},
-    {"DestroyFile", "rmfile", true, command_destroy_file},
-    {"CopyFile", "cp", true, command_copy_file},
+    {"CreateDirectory", "Mkdir", true, command_create_directory},
+    {"DestroyDirectory", "Rmdir", true, command_destroy_directory},
+    {"ChangeWorkDirectory", "Cd", true, command_change_directory},
+    {"LockWorkDirectory", "LockDir", false, command_lock_directory},
+    {"UnlockWorkDirectory", "UnlockDir", false, command_unlock_directory},
+    {"CreateFile", "MkFile", true, command_create_file},
+    {"DestroyFile", "RmFile", true, command_destroy_file},
+    {"CopyFile", "Cp", true, command_copy_file},
     {"CutFile", nullptr, true, command_cut_file},
     {"PasteFile", nullptr, true, command_paste_file},
-    {"RenameFile", "mv", true, command_rename_file},
-    {"CopyDirectory", "cpdir", true, command_copy_directory},
+    {"RenameFile", "Mv", true, command_rename_file},
+    {"CopyDirectory", "CpDir", true, command_copy_directory},
     {"CutDirectory", nullptr, true, command_cut_directory},
     {"PasteDirectory", nullptr, true, command_paste_directory},
-    {"RenameDirectory", "mvdir", true, command_rename_directory},
+    {"RenameDirectory", "MvDir", true, command_rename_directory},
     {"LoadFile", nullptr, true, command_load_file},
-    {"StoreFile", "write", true, command_store_file},
-    {"AppendFile", "append", true, command_append_file},
-    {"HexAppend", "hexa", true, command_hex_append},
-    {"ShowFile", "cat", true, command_show_file},
-    {"Run", "run", true, command_run},
-    {"RunImage", "runimg", true, command_run_image},
-    {"Spawn", "spawn", true, command_spawn},
-    {"ProcessWait", "pwait", true, command_process_wait},
-    {"ProcessList", "ps", true, command_process_list},
-    {"ModuleTests", "modtest", true, command_module_tests},
-    {"LoadModule", "loadmod", true, command_load_module},
-    {"UnloadModule", "unloadmod", true, command_unload_module},
-    {"AllocateMemory", "malloc", false, command_allocate_memory},
-    {"FreeMemory", "free", false, command_free_memory},
+    {"StoreFile", "Write", true, command_store_file},
+    {"AppendFile", "Append", true, command_append_file},
+    {"HexAppend", "Hexa", true, command_hex_append},
+    {"ShowFile", "Cat", true, command_show_file},
+    {"Run", nullptr, true, command_run},
+    {"RunImage", "RunImg", true, command_run_image},
+    {"Spawn", nullptr, true, command_spawn},
+    {"ProcessWait", "PWait", true, command_process_wait},
+    {"ProcessList", "Ps", true, command_process_list},
+    {"ModuleTests", "ModTest", true, command_module_tests},
+    {"LoadModule", "LoadMod", true, command_load_module},
+    {"UnloadModule", "UnloadMod", true, command_unload_module},
+    {"LoadDriver", nullptr, false, command_load_driver},
+    {"UnloadDriver", nullptr, false, command_unload_driver},
+    {"AllocateMemory", "Malloc", false, command_allocate_memory},
+    {"FreeMemory", "Free", false, command_free_memory},
     {"WriteMemory", nullptr, false, command_write_memory},
     {"ReadMemory", nullptr, false, command_read_memory},
     {"DumpMemory", nullptr, false, command_dump_memory},
@@ -349,10 +356,10 @@ const CommandEntry COMMANDS[] = {
     {"RecvConnect", nullptr, false, command_recv_connect},
     {"Ping", nullptr, false, command_ping},
     {"PingIPv6", nullptr, false, command_ping_ipv6},
-    {"IP", "ip", false, command_ip},
+    {"IP", nullptr, false, command_ip},
     {"Shutdown", nullptr, false, command_shutdown},
-    {"Reboot", "reboot", false, command_reboot},
-    {"Halt", "halt", false, command_halt},
+    {"Reboot", nullptr, false, command_reboot},
+    {"Halt", nullptr, false, command_halt},
     {"ReloadKernel", nullptr, true, command_reload_kernel},
     {"Echo", nullptr, false, command_echo},
 };
@@ -366,6 +373,20 @@ char lower_ascii(char value)
     return (value >= 'A' && value <= 'Z')
                ? static_cast<char>(value + ('a' - 'A'))
                : value;
+}
+
+char upper_ascii(char value)
+{
+    return (value >= 'a' && value <= 'z')
+               ? static_cast<char>(value - ('a' - 'A'))
+               : value;
+}
+
+void canonicalize_command_name(char* text)
+{
+    if (text != nullptr && text[0] != '\0') {
+        text[0] = upper_ascii(text[0]);
+    }
 }
 
 bool equals_ci(const char* left, const char* right)
@@ -1172,47 +1193,50 @@ void command_help(JobContext& context, const char*)
     }
     ctx_print(context,
               "Help    show this command list\n"
-              "SystemInfo / info       boot and kernel information\n"
-              "MemoryInfo / mem        firmware memory map\n"
-              "VirtualMemory / vm      page tables and translations\n"
-              "HeapInfo / heap         heap statistics\n"
-              "Uptime / ticks          timer ticks\n"
-              "DiskInfo / disks        block devices and mounts\n"
+              "SystemInfo / Info       boot and kernel information\n"
+              "MemoryInfo / Mem        firmware memory map\n"
+              "VirtualMemory / Vm      page tables and translations\n"
+              "HeapInfo / Heap         heap statistics\n"
+              "Uptime / Ticks          timer ticks\n"
+              "DiskInfo / Disks        block devices and mounts\n"
+              "Drivers                 list CuDv driver packages\n"
               "Sector                  dump data-disk sectors\n"
-              "DiskTest / disktest     storage self-test\n"
-              "FormatDisk / format     format diskN as FAT32 and mount it\n"
+              "DiskTest                storage self-test\n"
+              "FormatDisk / Format     format diskN as FAT32 and mount it\n"
               "FormatCuFS diskN        format diskN as native CuFS\n"
               "ListDirectories         list directories in a path\n"
               "ListFiles               list files in a path with full paths\n"
               "FileSystemTree          print a recursive filesystem tree\n"
-              "CreateDirectory / mkdir create a directory\n"
-              "DestroyDirectory / rmdir remove a directory tree\n"
-              "ChangeWorkDirectory / cd change this terminal's directory\n"
+              "CreateDirectory / Mkdir create a directory\n"
+              "DestroyDirectory / Rmdir remove a directory tree\n"
+              "ChangeWorkDirectory / Cd change this terminal's directory\n"
               "LockWorkDirectory       lock the terminal directory\n"
               "UnlockWorkDirectory     unlock the terminal directory\n"
-              "CreateFile / mkfile     create an empty file\n"
-              "DestroyFile / rmfile    remove a file\n"
-              "CopyFile / cp           copy a file\n"
+              "CreateFile / MkFile     create an empty file\n"
+              "DestroyFile / RmFile    remove a file\n"
+              "CopyFile / Cp           copy a file\n"
               "CutFile / PasteFile     move a file through the clipboard\n"
-              "RenameFile / mv         rename a file\n"
-              "CopyDirectory / cpdir   copy a directory tree\n"
+              "RenameFile / Mv         rename a file\n"
+              "CopyDirectory / CpDir   copy a directory tree\n"
               "CutDirectory / PasteDirectory  move a directory tree\n"
-              "RenameDirectory / mvdir rename a directory\n"
+              "RenameDirectory / MvDir rename a directory\n"
               "LoadFile                load a file into a memory handle\n"
-              "StoreFile / write       overwrite a file with text\n"
-              "AppendFile / append     append text to a file\n"
-              "HexAppend / hexa        append hex-encoded bytes to a file\n"
-              "ShowFile / cat          print a file\n"
-              "Run / run               run a CuEx image\n"
+              "StoreFile / Write       overwrite a file with text\n"
+              "AppendFile / Append     append text to a file\n"
+              "HexAppend / Hexa        append hex-encoded bytes to a file\n"
+              "ShowFile / Cat          print a file\n"
+              "Run                     run a CuEx image\n"
               "Spawn <path> [args...]  run a CuEx image as a process\n"
               "ProcessWait <id>        wait for a process and show its code\n"
-              "ProcessList / ps        list kernel processes\n"
+              "ProcessList / Ps        list kernel processes\n"
               "ModuleTests             run every registered module self-test\n"
-              "LoadModule <path.cukm>  load a CuKM from the filesystem\n"
+              "LoadModule <path|name>   load a CuKM (name searches \\modules)\n"
               "UnloadModule <name>     stop and unmap a loaded module\n"
+              "LoadDriver <name>       validate and mark a CuDv driver loaded\n"
+              "UnloadDriver <name>     release a loaded driver\n"
               "RunImage <addr> <size>  run a preloaded CuEx/PoEx image\n"
-              "AllocateMemory / malloc allocate a memory handle\n"
-              "FreeMemory / free       free a memory handle\n"
+              "AllocateMemory / Malloc allocate a memory handle\n"
+              "FreeMemory / Free       free a memory handle\n"
               "WriteMemory             write hex bytes into a handle\n"
               "ReadMemory              read a handle\n"
               "DumpMemory              hex dump a handle\n"
@@ -1225,7 +1249,7 @@ void command_help(JobContext& context, const char*)
               "ListConnects            list connections\n"
               "SendConnect / RecvConnect send and receive datagrams\n"
               "Ping / PingIPv6         ICMP echo\n"
-              "IP / ip                 show or set IPv4 configuration\n"
+              "IP                      show or set IPv4 configuration\n"
               "Shutdown / Reboot / Halt\n"
               "ReloadKernel [path]     warm-reload and refresh boot data\n"
               "Gui                     VBE desktop with PS/2 mouse; Esc exits\n"
@@ -1233,8 +1257,11 @@ void command_help(JobContext& context, const char*)
               "\n"
               "Paths use space-separated components: . is here, .. is up,\n"
               "... is the directory's in-memory cache file. Quote names with\n"
-              "spaces, e.g. mkdir \"/disk1/Hello Directory\".\n"
+              "spaces, e.g. Mkdir \"/disk1/Hello Directory\".\n"
               "Prefix a command with #N to target terminal N (0-9).\n"
+              "Wait / Sync, Clear, Terminals / Ps, Focus <0-9>, History\n"
+              "meta-commands run on the input shell; command names are\n"
+              "canonical with an uppercase first letter.\n"
               "Wait drains the terminal queues; Terminals lists them.\n");
     context.severity = severity_max(context.severity, Severity::Info);
     ctx_print(context, "\nInstalled command modules (/disk1/system/commands):\n");
@@ -1417,6 +1444,34 @@ void command_disks(JobContext& context, const char*)
     if (data_count > fs::MAX_VOLUMES) {
         ctx_warn(context, "%u extra data disk(s) are not mountable (limit %u)\n",
                  data_count - fs::MAX_VOLUMES, fs::MAX_VOLUMES);
+    }
+    context.severity = severity_max(context.severity, Severity::Info);
+}
+
+void command_drivers(JobContext& context, const char*)
+{
+    const u32 count = driver::scan();
+    if (count == 0) {
+        ctx_print(context, "no CuDv driver packages found\n");
+        return;
+    }
+    ctx_print(context, "CuDv driver packages: %u\n", count);
+    for (u32 index = 0; index < count; ++index) {
+        driver::Info info{};
+        if (!driver::info(index, info)) {
+            continue;
+        }
+        ctx_print(context, "  %s %s arch=%s payload=%llu%s%s\n", info.name,
+                  info.version,
+                  info.arch == 1 ? "x86_64" :
+                  (info.arch == 2 ? "aarch64" : "any"),
+                  static_cast<unsigned long long>(info.payload_size),
+                  (info.flags & driver::FLAG_PRESENT) != 0
+                      ? "" : " (no payload for this arch)",
+                  (info.flags & driver::FLAG_LOADED) != 0 ? " [loaded]" : "");
+        if (info.description[0] != '\0') {
+            ctx_print(context, "    %s\n", info.description);
+        }
     }
     context.severity = severity_max(context.severity, Severity::Info);
 }
@@ -2733,16 +2788,32 @@ void command_run(JobContext& context, const char* argument)
 {
     char requested[PATH_CAPACITY];
     char path[PATH_CAPACITY];
-    trim_argument(argument, requested, sizeof(requested));
-    if (requested[0] == '\0') {
-        ctx_error(context, "usage: Run <path.cuex>\n");
+    const char* cursor = argument;
+    if (!next_token(cursor, requested, sizeof(requested))) {
+        ctx_error(context, "usage: Run <path.cuex> [args...]\n");
         return;
     }
-    if (!resolve_argument_path(context.cwd, argument, path, sizeof(path)) ||
+    if (!resolve_argument_path(context.cwd, requested, path, sizeof(path)) ||
         !volume_ready(context, path)) {
         return;
     }
-    (void)user::run(path);
+
+    char storage[31][128];
+    const char* argv[32];
+    u32 argc = 0;
+    argv[argc++] = path;
+    char token[128];
+    while (argc < 32 && next_token(cursor, token, sizeof(token))) {
+        usize length = strlen(token);
+        if (length + 1 > sizeof(storage[argc - 1])) {
+            ctx_error(context, "argument is too long\n");
+            return;
+        }
+        memcpy(storage[argc - 1], token, length + 1);
+        argv[argc] = storage[argc - 1];
+        ++argc;
+    }
+    (void)user::run(path, argv, argc);
     context.severity = severity_max(context.severity, Severity::Info);
 }
 
@@ -2751,10 +2822,104 @@ void command_load_module(JobContext& context, const char* argument)
     char requested[PATH_CAPACITY];
     char path[PATH_CAPACITY];
     trim_argument(argument, requested, sizeof(requested));
-    if (requested[0] == '\0' ||
-        !resolve_argument_path(context.cwd, requested, path, sizeof(path)) ||
-        !volume_ready(context, path)) {
-        ctx_error(context, "usage: LoadModule <path.cukm>\n");
+    if (requested[0] == '\0') {
+        ctx_error(context, "usage: LoadModule <path.cukm|name>\n");
+        return;
+    }
+
+    bool found = false;
+    bool plain_name = true;
+    for (const char* scan = requested; *scan != '\0'; ++scan) {
+        if (*scan == '/' || *scan == '.') {
+            plain_name = false;
+            break;
+        }
+    }
+    if (plain_name) {
+        // Name form: LoadModule CuInstaller searches \modules on every mounted
+        // volume (current volume first, and <name>-aarch64.cukm on AArch64),
+        // then the legacy system and root locations.
+        char name[96];
+        usize length = 0;
+        while (requested[length] != '\0' && length + 1 < sizeof(name)) {
+            name[length] = requested[length];
+            ++length;
+        }
+        name[length] = '\0';
+#if defined(__aarch64__)
+        // dist/installer ships CuInstaller-aarch64.cukm; accept both spellings.
+        const char* suffixes[2] = {"-aarch64", ""};
+#else
+        const char* suffixes[1] = {""};
+#endif
+        const u32 suffix_count =
+            static_cast<u32>(sizeof(suffixes) / sizeof(suffixes[0]));
+        char candidate[PATH_CAPACITY];
+        auto try_prefix = [&](const char* prefix) {
+            if (found) {
+                return;
+            }
+            for (u32 suffix_index = 0; suffix_index < suffix_count;
+                 ++suffix_index) {
+                usize position = 0;
+                append_text(candidate, sizeof(candidate), position, prefix);
+                append_text(candidate, sizeof(candidate), position, name);
+                append_text(candidate, sizeof(candidate), position,
+                            suffixes[suffix_index]);
+                append_text(candidate, sizeof(candidate), position, ".cukm");
+                fs::Entry entry;
+                if (fs::lookup(candidate, entry) && !entry.directory) {
+                    const usize copy = strlen(candidate);
+                    memcpy(path, candidate, copy + 1);
+                    found = true;
+                    return;
+                }
+            }
+        };
+
+        const u32 cwd_volume = volume_of(context.cwd);
+        const u32 first_volume = (cwd_volume != 0 ? cwd_volume : 1) - 1;
+        char modules_root[32];
+        char searched[128];
+        usize searched_position = 0;
+        searched[0] = '\0';
+        for (u32 offset = 0; offset < fs::MAX_VOLUMES && !found; ++offset) {
+            const u32 volume = (first_volume + offset) % fs::MAX_VOLUMES;
+            if (!fs::mounted(volume)) {
+                continue;
+            }
+            usize position = 0;
+            modules_root[0] = '\0';
+            append_text(modules_root, sizeof(modules_root), position, "/disk");
+            append_number(modules_root, sizeof(modules_root), position,
+                          volume + 1, 10);
+            append_text(modules_root, sizeof(modules_root), position,
+                        "/modules/");
+            if (searched_position != 0) {
+                append_text(searched, sizeof(searched), searched_position, " ");
+            }
+            append_text(searched, sizeof(searched), searched_position, "/disk");
+            append_number(searched, sizeof(searched), searched_position,
+                          volume + 1, 10);
+            append_text(searched, sizeof(searched), searched_position,
+                        "/modules");
+            try_prefix(modules_root);
+        }
+        if (!found) {
+            try_prefix("/disk1/system/modules/");
+            try_prefix("/disk1/");
+        }
+        if (!found) {
+            ctx_error(context, "module not found: %s (searched %s)\n",
+                      requested,
+                      searched_position != 0 ? searched : "/diskN/modules");
+            return;
+        }
+    }
+    if (!found &&
+        (!resolve_argument_path(context.cwd, requested, path, sizeof(path)) ||
+         !volume_ready(context, path))) {
+        ctx_error(context, "module not found: %s\n", requested);
         return;
     }
     if (module::load_file(path)) {
@@ -2778,6 +2943,43 @@ void command_unload_module(JobContext& context, const char* argument)
         context.severity = severity_max(context.severity, Severity::Info);
     } else {
         ctx_error(context, "cannot unload module: %s\n", name);
+    }
+}
+
+void command_load_driver(JobContext& context, const char* argument)
+{
+    char name[64];
+    trim_argument(argument, name, sizeof(name));
+    if (name[0] == '\0') {
+        ctx_error(context, "usage: LoadDriver <name>\n");
+        return;
+    }
+    if (driver::count() == 0) {
+        (void)driver::scan();
+    }
+    if (driver::load(name)) {
+        ctx_print(context, "driver loaded: %s\n", name);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "cannot load driver %s: %s\n", name,
+                  driver::last_error());
+    }
+}
+
+void command_unload_driver(JobContext& context, const char* argument)
+{
+    char name[64];
+    trim_argument(argument, name, sizeof(name));
+    if (name[0] == '\0') {
+        ctx_error(context, "usage: UnloadDriver <name>\n");
+        return;
+    }
+    if (driver::unload(name)) {
+        ctx_print(context, "driver unloaded: %s\n", name);
+        context.severity = severity_max(context.severity, Severity::Info);
+    } else {
+        ctx_error(context, "cannot unload driver %s: %s\n", name,
+                  driver::last_error());
     }
 }
 
@@ -3424,11 +3626,11 @@ void command_ip(JobContext& context, const char* argument)
         const char* cursor = trimmed;
         char word[32];
         next_token(cursor, word, sizeof(word));
-        if (equals_ci(word, "set")) {
+        if (equals_ci(word, "Set")) {
             char address_text[64];
             char gateway_text[64];
             if (!next_token(cursor, address_text, sizeof(address_text))) {
-                ctx_error(context, "usage: IP set <addr>[/prefix] [gateway]\n");
+                ctx_error(context, "usage: IP Set <addr>[/prefix] [gateway]\n");
                 return;
             }
             u32 address = 0;
@@ -3463,7 +3665,7 @@ void command_ip(JobContext& context, const char* argument)
                 prefix == 0 ? 0 : 0xFFFFFFFFU << (32 - prefix);
             (void)net::set_ipv4(address, mask, gateway);
         } else {
-            ctx_error(context, "usage: IP [set <addr>[/prefix] [gateway]]\n");
+            ctx_error(context, "usage: IP [Set <addr>[/prefix] [gateway]]\n");
             return;
         }
     }
@@ -3829,7 +4031,7 @@ const char* env_builtin(JobContext& context, const char* name, char* scratch,
         return "cu";
     }
     if (strcmp(name, "OS_VERSION") == 0) {
-        return "1.1.0";
+        return CUKERNEL_VERSION_STRING;
     }
     if (strcmp(name, "USER") == 0) {
         char text[4096];
@@ -4040,6 +4242,7 @@ bool command_scan_entry(const fs::Entry& entry, void* raw)
     }
     memcpy(command, name, copy);
     command[copy] = '\0';
+    canonicalize_command_name(command);
     ctx_print(*scan->context, "  %-20s %s\n", command, scan->directory);
     scan->any = true;
     return true;
@@ -4151,35 +4354,70 @@ void list_application_commands(JobContext& context)
     }
 }
 
-bool find_external_path(JobContext& context, const char* name, char* output,
-                        usize capacity)
+struct CucmScan {
+    const char* directory;
+    const char* file_name;
+    char* output;
+    usize capacity;
+    bool found;
+};
+
+bool cucm_scan_entry(const fs::Entry& entry, void* raw)
+{
+    if (entry.directory) {
+        return true;
+    }
+    auto* scan = static_cast<CucmScan*>(raw);
+    if (!equals_ci(entry.name, scan->file_name)) {
+        return true;
+    }
+    usize position = 0;
+    scan->output[0] = '\0';
+    append_text(scan->output, scan->capacity, position, scan->directory);
+    append_text(scan->output, scan->capacity, position, "/");
+    append_text(scan->output, scan->capacity, position, entry.name);
+    scan->found = true;
+    return false;
+}
+
+bool find_command_file(const char* directory, const char* name, char* output,
+                       usize capacity)
 {
     char candidate[PATH_CAPACITY];
     usize position = 0;
-    candidate[0] = 0;
-    append_text(candidate, sizeof(candidate), position, context.cwd);
+    candidate[0] = '\0';
+    append_text(candidate, sizeof(candidate), position, directory);
     append_text(candidate, sizeof(candidate), position, "/");
     append_text(candidate, sizeof(candidate), position, name);
     append_text(candidate, sizeof(candidate), position, ".cucm");
     fs::Entry entry;
-    if (fs::lookup(candidate, entry)) {
+    if (fs::lookup(candidate, entry) && !entry.directory) {
         copy_text(output, capacity, candidate);
         return true;
     }
-    candidate[0] = 0;
+    char file_name[96];
     position = 0;
-    append_text(candidate, sizeof(candidate), position, COMMAND_PATH);
-    append_text(candidate, sizeof(candidate), position, "/");
-    append_text(candidate, sizeof(candidate), position, name);
-    append_text(candidate, sizeof(candidate), position, ".cucm");
-    if (fs::lookup(candidate, entry)) {
-        copy_text(output, capacity, candidate);
+    file_name[0] = '\0';
+    append_text(file_name, sizeof(file_name), position, name);
+    append_text(file_name, sizeof(file_name), position, ".cucm");
+    CucmScan scan{directory, file_name, output, capacity, false};
+    (void)fs::list(directory, cucm_scan_entry, &scan);
+    return scan.found;
+}
+
+bool find_external_path(JobContext& context, const char* name, char* output,
+                        usize capacity)
+{
+    if (find_command_file(context.cwd, name, output, capacity)) {
+        return true;
+    }
+    if (find_command_file(COMMAND_PATH, name, output, capacity)) {
         return true;
     }
     const u32 count = collect_applications();
     for (u32 index = 0; index < count; ++index) {
         char directory[PATH_CAPACITY];
-        position = 0;
+        usize position = 0;
         directory[0] = 0;
         append_text(directory, sizeof(directory), position,
                     "/disk1/software/application");
@@ -4199,7 +4437,6 @@ bool find_external_path(JobContext& context, const char* name, char* output,
 bool run_cucm(JobContext& context, const char* path, const char* name,
               const char* argument)
 {
-    (void)argument;
     File file(File::DiskFile, path);
     if (!file.open()) {
         ctx_error(context, "cannot open command: %s\n", path);
@@ -4225,6 +4462,24 @@ bool run_cucm(JobContext& context, const char* path, const char* name,
         return false;
     }
 
+    char member_base[64];
+    usize base_length = 0;
+    const char* base = path;
+    for (const char* scan = path; *scan != '\0'; ++scan) {
+        if (*scan == '/') {
+            base = scan + 1;
+        }
+    }
+    while (base[base_length] != '\0' && base[base_length] != '.' &&
+           base_length + 1 < sizeof(member_base)) {
+        member_base[base_length] = base[base_length];
+        ++base_length;
+    }
+    member_base[base_length] = '\0';
+    if (base_length == 0) {
+        copy_text(member_base, sizeof(member_base), name);
+    }
+
     char member[96];
     usize position = 0;
     member[0] = '\0';
@@ -4233,7 +4488,7 @@ bool run_cucm(JobContext& context, const char* path, const char* name,
 #else
     append_text(member, sizeof(member), position, "aarch64/");
 #endif
-    append_text(member, sizeof(member), position, name);
+    append_text(member, sizeof(member), position, member_base);
     append_text(member, sizeof(member), position, ".bin");
 
     u8* payload = static_cast<u8*>(heap::allocate(size));
@@ -4253,8 +4508,29 @@ bool run_cucm(JobContext& context, const char* path, const char* name,
         return false;
     }
 
+    char storage[31][128];
+    const char* argv[32];
+    u32 argc = 0;
+    argv[argc++] = name;
+    char token[128];
+    const char* cursor = argument != nullptr ? argument : "";
+    while (argc < 32 && next_token(cursor, token, sizeof(token))) {
+        usize length = strlen(token);
+        if (length + 1 > sizeof(storage[argc - 1])) {
+            heap::deallocate(payload);
+            ctx_error(context, "command argument is too long\n");
+            return false;
+        }
+        memcpy(storage[argc - 1], token, length + 1);
+        argv[argc] = storage[argc - 1];
+        ++argc;
+    }
+
     FsGuard guard(context);
-    const bool ok = user::run_image(payload, written);
+    user::RunResult result{};
+    const bool ok = user::run_image_argv(payload, written, argv, argc,
+                                         result) &&
+                    !result.faulted;
     heap::deallocate(payload);
     if (!ok) {
         ctx_error(context, "command failed: %s\n", name);
@@ -4268,10 +4544,12 @@ bool run_external(JobContext& context, const char* command,
 {
     char name[64];
     copy_text(name, sizeof(name), command);
-    const usize length = strlen(name);
-    if (length > 5 && equals_ci(name + length - 5, ".cucm")) {
-        name[length - 5] = '\0';
+    usize name_length = strlen(name);
+    if (name_length > 5 && equals_ci(name + name_length - 5, ".cucm")) {
+        name_length -= 5;
+        name[name_length] = '\0';
     }
+    canonicalize_command_name(name);
     char path[PATH_CAPACITY];
     bool found = false;
     {
@@ -4285,9 +4563,25 @@ bool run_external(JobContext& context, const char* command,
     if (path_length > 5 && equals_ci(path + path_length - 5, ".cucm")) {
         return run_cucm(context, path, name, argument);
     }
-    (void)argument;
+
+    char storage[31][128];
+    const char* argv[32];
+    u32 argc = 0;
+    argv[argc++] = path;
+    char token[128];
+    const char* cursor = argument != nullptr ? argument : "";
+    while (argc < 32 && next_token(cursor, token, sizeof(token))) {
+        usize token_length = strlen(token);
+        if (token_length + 1 > sizeof(storage[argc - 1])) {
+            ctx_error(context, "argument is too long\n");
+            return false;
+        }
+        memcpy(storage[argc - 1], token, token_length + 1);
+        argv[argc] = storage[argc - 1];
+        ++argc;
+    }
     FsGuard guard(context);
-    return user::run(path);
+    return user::run(path, argv, argc);
 }
 
 bool script_condition(JobContext& context, const char* cursor, bool& result,
@@ -4299,13 +4593,13 @@ bool script_condition(JobContext& context, const char* cursor, bool& result,
         return false;
     }
     bool negate = false;
-    if (equals_ci(token, "not")) {
+    if (equals_ci(token, "Not")) {
         negate = true;
         if (!next_token(cursor, token, sizeof(token))) {
             return false;
         }
     }
-    if (equals_ci(token, "exist")) {
+    if (equals_ci(token, "Exist")) {
         char target[PATH_CAPACITY];
         if (!next_token(cursor, target, sizeof(target))) {
             return false;
@@ -4318,8 +4612,8 @@ bool script_condition(JobContext& context, const char* cursor, bool& result,
         }
         fs::Entry entry;
         result = fs::lookup(path, entry);
-    } else if (equals_ci(token, "equal") || equals_ci(token, "notequal")) {
-        const bool invert = equals_ci(token, "notequal");
+    } else if (equals_ci(token, "Equal") || equals_ci(token, "NotEqual")) {
+        const bool invert = equals_ci(token, "NotEqual");
         char left[128];
         char right[128];
         if (!next_token(cursor, left, sizeof(left)) ||
@@ -4370,7 +4664,7 @@ bool script_statement(JobContext& context, char* line, u32 depth,
     word[length] = '\0';
     skip_spaces(scan);
 
-    if (equals_ci(word, "set")) {
+    if (equals_ci(word, "Set")) {
         char name[ENV_NAME];
         if (!next_token(scan, name, sizeof(name))) {
             ctx_error(context, "set: missing name\n");
@@ -4381,20 +4675,20 @@ bool script_statement(JobContext& context, char* line, u32 depth,
         env_set(name, value);
         return true;
     }
-    if (equals_ci(word, "unset")) {
+    if (equals_ci(word, "Unset")) {
         char name[ENV_NAME];
         if (next_token(scan, name, sizeof(name))) {
             env_unset(name);
         }
         return true;
     }
-    if (equals_ci(word, "echo")) {
+    if (equals_ci(word, "Echo")) {
         char text[ENV_VALUE * 2];
         trim_argument(scan, text, sizeof(text));
         ctx_print(context, "%s\n", text);
         return true;
     }
-    if (equals_ci(word, "exit")) {
+    if (equals_ci(word, "Exit")) {
         char code_text[32];
         trim_argument(scan, code_text, sizeof(code_text));
         u32 code = 0;
@@ -4406,7 +4700,7 @@ bool script_statement(JobContext& context, char* line, u32 depth,
         exited = true;
         return true;
     }
-    if (equals_ci(word, "call") || equals_ci(word, "source")) {
+    if (equals_ci(word, "Call") || equals_ci(word, "Source")) {
         char target[PATH_CAPACITY];
         if (!next_token(scan, target, sizeof(target))) {
             ctx_error(context, "call: missing script path\n");
@@ -4427,7 +4721,7 @@ bool script_statement(JobContext& context, char* line, u32 depth,
         exit_code = status;
         return status == 0;
     }
-    if (equals_ci(word, "if")) {
+    if (equals_ci(word, "If")) {
         bool condition = false;
         const char* rest = nullptr;
         if (!script_condition(context, scan, condition, rest)) {
@@ -4441,11 +4735,11 @@ bool script_statement(JobContext& context, char* line, u32 depth,
         copy_text(rest_copy, sizeof(rest_copy), rest);
         return script_statement(context, rest_copy, depth, exit_code, exited);
     }
-    if (equals_ci(word, "cd") || equals_ci(word, "ChangeWorkDirectory")) {
+    if (equals_ci(word, "Cd") || equals_ci(word, "ChangeWorkDirectory")) {
         command_change_directory(context, scan);
         return true;
     }
-    if (equals_ci(word, "run")) {
+    if (equals_ci(word, "Run")) {
         command_run(context, scan);
         return true;
     }
@@ -4699,7 +4993,7 @@ bool dependency_satisfied(JobContext& context, const char* line)
     append_text(version_path, sizeof(version_path), position, "/version");
     char installed[32];
     if (!read_text_file(version_path, installed, sizeof(installed), position)) {
-        ctx_error(context, "cup: missing dependency %s %s\n", name, required);
+        ctx_error(context, "Cup: missing dependency %s %s\n", name, required);
         return false;
     }
     const int compare = version_compare(installed, required);
@@ -4716,7 +5010,7 @@ bool dependency_satisfied(JobContext& context, const char* line)
         ok = compare == 0;
     }
     if (!ok) {
-        ctx_error(context, "cup: %s %s is installed but %s is required\n",
+        ctx_error(context, "Cup: %s %s is installed but %s is required\n",
                   name, installed, required);
     }
     return ok;
@@ -4741,7 +5035,7 @@ bool cup_member(const char* path, u64 size, void* raw)
         return true;
     }
     if (size == 0 || size > MAX_PACKAGE_BYTES) {
-        ctx_error(*install->context, "cup: invalid member size for %s\n", path);
+        ctx_error(*install->context, "Cup: invalid member size for %s\n", path);
         install->failed = true;
         return false;
     }
@@ -4760,20 +5054,20 @@ bool cup_member(const char* path, u64 size, void* raw)
         }
     }
     if (slash == nullptr) {
-        ctx_error(*install->context, "cup: invalid destination %s\n",
+        ctx_error(*install->context, "Cup: invalid destination %s\n",
                   destination);
         install->failed = true;
         return false;
     }
     *slash = 0;
     if (!ensure_directory(parent)) {
-        ctx_error(*install->context, "cup: cannot create %s\n", parent);
+        ctx_error(*install->context, "Cup: cannot create %s\n", parent);
         install->failed = true;
         return false;
     }
     u8* buffer = static_cast<u8*>(heap::allocate(static_cast<usize>(size)));
     if (buffer == nullptr) {
-        ctx_error(*install->context, "cup: out of memory for %s\n", path);
+        ctx_error(*install->context, "Cup: out of memory for %s\n", path);
         install->failed = true;
         return false;
     }
@@ -4782,7 +5076,7 @@ bool cup_member(const char* path, u64 size, void* raw)
                                              path, buffer,
                                              static_cast<usize>(size), written);
     if (!ok || written != size) {
-        ctx_error(*install->context, "cup: extract %s: %s\n", path,
+        ctx_error(*install->context, "Cup: extract %s: %s\n", path,
                   cuformat::last_error());
         heap::deallocate(buffer);
         install->failed = true;
@@ -4791,7 +5085,7 @@ bool cup_member(const char* path, u64 size, void* raw)
     fs::Entry existing;
     if (!fs::create_file(destination)) {
         if (!fs::lookup(destination, existing) || existing.directory) {
-            ctx_error(*install->context, "cup: cannot create %s\n", destination);
+            ctx_error(*install->context, "Cup: cannot create %s\n", destination);
             heap::deallocate(buffer);
             install->failed = true;
             return false;
@@ -4799,13 +5093,13 @@ bool cup_member(const char* path, u64 size, void* raw)
     }
     File file(File::DiskFile, destination);
     if (!file.open()) {
-        ctx_error(*install->context, "cup: cannot open %s\n", destination);
+        ctx_error(*install->context, "Cup: cannot open %s\n", destination);
         heap::deallocate(buffer);
         install->failed = true;
         return false;
     }
     if (!file.truncate(0)) {
-        ctx_error(*install->context, "cup: cannot truncate %s\n", destination);
+        ctx_error(*install->context, "Cup: cannot truncate %s\n", destination);
         file.close();
         heap::deallocate(buffer);
         install->failed = true;
@@ -4819,7 +5113,7 @@ bool cup_member(const char* path, u64 size, void* raw)
         }
         const isize result = file.write(buffer + offset, chunk);
         if (result <= 0) {
-            ctx_error(*install->context, "cup: short write %s at %llu\n",
+            ctx_error(*install->context, "Cup: short write %s at %llu\n",
                       destination,
                       static_cast<unsigned long long>(offset));
             file.close();
@@ -4874,7 +5168,7 @@ bool install_dependencies(JobContext& context, const char* text, u32 depth)
             append_text(path, sizeof(path), position, ".cupk");
             File file(File::DiskFile, path);
             if (!file.open()) {
-                ctx_error(context, "cup: dependency %s is not installed and %s "
+                ctx_error(context, "Cup: dependency %s is not installed and %s "
                           "is missing\n", name, path);
                 return false;
             }
@@ -4913,7 +5207,7 @@ bool install_package(JobContext& context, const u8* blob, usize size,
                      u32 depth)
 {
     if (depth >= MAX_INSTALL_DEPTH) {
-        ctx_error(context, "cup: dependency depth limit reached\n");
+        ctx_error(context, "Cup: dependency depth limit reached\n");
         return false;
     }
     char belonging[64];
@@ -4923,14 +5217,14 @@ bool install_package(JobContext& context, const u8* blob, usize size,
     if (!package_text(blob, size, "belonging", belonging, sizeof(belonging)) ||
         !package_text(blob, size, "arch", arch, sizeof(arch)) ||
         !package_text(blob, size, "version", version, sizeof(version))) {
-        ctx_error(context, "cup: package metadata is incomplete\n");
+        ctx_error(context, "Cup: package metadata is incomplete\n");
         return false;
     }
     if (!package_text(blob, size, "rely", rely, sizeof(rely))) {
         rely[0] = '\0';
     }
     if (!valid_package_name(belonging)) {
-        ctx_error(context, "cup: invalid package name\n");
+        ctx_error(context, "Cup: invalid package name\n");
         return false;
     }
 #if defined(__x86_64__)
@@ -4939,7 +5233,7 @@ bool install_package(JobContext& context, const u8* blob, usize size,
     const char* native_arch = "aarch64";
 #endif
     if (strcmp(arch, "all") != 0 && strcmp(arch, native_arch) != 0) {
-        ctx_error(context, "cup: package is for %s, this machine is %s\n",
+        ctx_error(context, "Cup: package is for %s, this machine is %s\n",
                   arch, native_arch);
         return false;
     }
@@ -4953,7 +5247,7 @@ bool install_package(JobContext& context, const u8* blob, usize size,
     append_text(root, sizeof(root), position, "/");
     append_text(root, sizeof(root), position, belonging);
     if (!ensure_directory(root)) {
-        ctx_error(context, "cup: cannot create %s\n", root);
+        ctx_error(context, "Cup: cannot create %s\n", root);
         return false;
     }
     char directory[PATH_CAPACITY];
@@ -4974,12 +5268,12 @@ bool install_package(JobContext& context, const u8* blob, usize size,
     CupInstall install{&context, blob, size, root, 0, false};
     if (!cuformat::visit_members(blob, size, cup_member, &install) ||
         install.failed) {
-        ctx_error(context, "cup: package extraction failed: %s\n",
+        ctx_error(context, "Cup: package extraction failed: %s\n",
                   cuformat::last_error());
         return false;
     }
     if (install.files == 0) {
-        ctx_error(context, "cup: package has no prog/auto/icon members\n");
+        ctx_error(context, "Cup: package has no prog/auto/icon members\n");
         return false;
     }
 
@@ -5003,7 +5297,7 @@ bool install_package(JobContext& context, const u8* blob, usize size,
         if (!fileio::write(path, metadata[index].value,
                            strlen(metadata[index].value),
                            fileio::WRITE_TRUNCATE)) {
-            ctx_error(context, "cup: cannot write %s\n", path);
+            ctx_error(context, "Cup: cannot write %s\n", path);
             return false;
         }
     }
@@ -5011,7 +5305,7 @@ bool install_package(JobContext& context, const u8* blob, usize size,
     position = strlen(path);
     append_text(path, sizeof(path), position, "/installed.cupk");
     (void)fileio::write(path, blob, size, fileio::WRITE_TRUNCATE);
-    ctx_print(context, "cup: installed %s %s (%u files) in %s\n", belonging,
+    ctx_print(context, "Cup: installed %s %s (%u files) in %s\n", belonging,
               version, install.files, root);
     context.severity = severity_max(context.severity, Severity::Info);
     return true;
@@ -5049,13 +5343,13 @@ void command_cup(JobContext& context, const char* argument)
     const char* cursor = argument;
     if (!next_token(cursor, action, sizeof(action))) {
         ctx_print(context,
-                  "usage: cup install <file.cupk>\n"
-                  "       cup list\n"
-                  "       cup info <name>\n"
-                  "       cup remove <name>\n");
+                  "usage: Cup Install <file.cupk>\n"
+                  "       Cup List\n"
+                  "       Cup Info <name>\n"
+                  "       Cup Remove <name>\n");
         return;
     }
-    if (equals_ci(action, "install")) {
+    if (equals_ci(action, "Install")) {
         char path[PATH_CAPACITY];
         if (!resolve_argument_path(context.cwd, cursor, path, sizeof(path)) ||
             !volume_ready(context, path)) {
@@ -5063,43 +5357,43 @@ void command_cup(JobContext& context, const char* argument)
         }
         File file(File::DiskFile, path);
         if (!file.open()) {
-            ctx_error(context, "cup: cannot open %s\n", path);
+            ctx_error(context, "Cup: cannot open %s\n", path);
             return;
         }
         const usize size = file.size();
         if (size == 0 || size > MAX_PACKAGE_BYTES) {
             file.close();
-            ctx_error(context, "cup: invalid package size\n");
+            ctx_error(context, "Cup: invalid package size\n");
             return;
         }
         u8* blob = static_cast<u8*>(heap::allocate(size));
         if (blob == nullptr) {
             file.close();
-            ctx_error(context, "cup: out of memory\n");
+            ctx_error(context, "Cup: out of memory\n");
             return;
         }
         const isize read = file.read(blob, size);
         file.close();
         if (read != static_cast<isize>(size)) {
             heap::deallocate(blob);
-            ctx_error(context, "cup: short read\n");
+            ctx_error(context, "Cup: short read\n");
             return;
         }
         (void)install_package(context, blob, size, 0);
         heap::deallocate(blob);
         return;
     }
-    if (equals_ci(action, "list")) {
+    if (equals_ci(action, "List")) {
         ctx_print(context, "installed packages in %s:\n", APPLICATION_ROOT);
         CupList list{&context};
         (void)fs::list(APPLICATION_ROOT, cup_list_entry, &list);
         return;
     }
-    if (equals_ci(action, "info")) {
+    if (equals_ci(action, "Info")) {
         char name[64];
         if (!next_token(cursor, name, sizeof(name)) ||
             !valid_package_name(name)) {
-            ctx_error(context, "usage: cup info <name>\n");
+            ctx_error(context, "usage: Cup Info <name>\n");
             return;
         }
         for (u32 index = 0; index < 4; ++index) {
@@ -5122,11 +5416,11 @@ void command_cup(JobContext& context, const char* argument)
         }
         return;
     }
-    if (equals_ci(action, "remove")) {
+    if (equals_ci(action, "Remove")) {
         char name[64];
         if (!next_token(cursor, name, sizeof(name)) ||
             !valid_package_name(name)) {
-            ctx_error(context, "usage: cup remove <name>\n");
+            ctx_error(context, "usage: Cup Remove <name>\n");
             return;
         }
         char path[PATH_CAPACITY];
@@ -5137,19 +5431,19 @@ void command_cup(JobContext& context, const char* argument)
         append_text(path, sizeof(path), position, name);
         fs::Entry entry;
         if (!fs::lookup(path, entry) || !entry.directory) {
-            ctx_error(context, "cup: %s is not installed\n", name);
+            ctx_error(context, "Cup: %s is not installed\n", name);
             return;
         }
         if (!fs::remove_directory(path)) {
-            ctx_error(context, "cup: cannot remove %s\n", path);
+            ctx_error(context, "Cup: cannot remove %s\n", path);
             return;
         }
         cache_drop(path, true);
-        ctx_print(context, "cup: removed %s\n", name);
+        ctx_print(context, "Cup: removed %s\n", name);
         context.severity = severity_max(context.severity, Severity::Info);
         return;
     }
-    ctx_error(context, "cup: unknown action %s\n", action);
+    ctx_error(context, "Cup: unknown action %s\n", action);
 }
 
 // ---------------------------------------------------------------------------
@@ -5172,11 +5466,10 @@ const CommandEntry* find_command(const char* name)
 
 bool intrinsic_command(const char* name)
 {
-    return equals_ci(name, "Help") || equals_ci(name, "help") ||
-           equals_ci(name, "CuSh") || equals_ci(name, "cush") ||
+    return equals_ci(name, "Help") || equals_ci(name, "CuSh") ||
            equals_ci(name, "AutoStartup") ||
-           equals_ci(name, "ChangeWorkDirectory") || equals_ci(name, "cd") ||
-           equals_ci(name, "Echo") || equals_ci(name, "echo");
+           equals_ci(name, "ChangeWorkDirectory") ||
+           equals_ci(name, "Cd") || equals_ci(name, "Echo");
 }
 
 bool run_path_command(JobContext& context, const char* command,
@@ -5660,7 +5953,7 @@ void handle_meta_command(const char* command, const char* argument)
         clear_log();
         render_all();
     } else if (equals_ci(command, "Terminals") ||
-               equals_ci(command, "ps")) {
+               equals_ci(command, "Ps")) {
         list_terminals();
     } else if (equals_ci(command, "Focus")) {
         char token[16];
@@ -5684,7 +5977,16 @@ void handle_meta_command(const char* command, const char* argument)
         if (g_boot_info == nullptr || !gui::available(*g_boot_info)) {
             main_log("GUI unavailable: firmware supplied no framebuffer\n");
         } else {
+            const char* icon_pack = nullptr;
+            fs::Entry entry;
+            if (fs::lookup("/disk1/system/commands/cudesktop.cukm", entry)) {
+                icon_pack = "/disk1/system/commands/cudesktop.cukm";
+            } else if (fs::lookup("/disk1/cudesktop.cukm", entry)) {
+                icon_pack = "/disk1/cudesktop.cukm";
+            }
+            gui::set_icon_pack(icon_pack);
             gui::run(*g_boot_info);
+            gui::set_icon_pack(nullptr);
             console::clear();
             render_all();
             main_log("GUI closed, back to CuShell\n");
@@ -5697,27 +5999,42 @@ bool is_meta_command(const char* command)
 {
     return equals_ci(command, "Wait") || equals_ci(command, "Sync") ||
            equals_ci(command, "Clear") || equals_ci(command, "Terminals") ||
-           equals_ci(command, "ps") || equals_ci(command, "Focus") ||
+           equals_ci(command, "Ps") || equals_ci(command, "Focus") ||
            equals_ci(command, "History") || equals_ci(command, "Gui");
 }
 
+u32 terminal_depth(u32 index)
+{
+    return queue_size(g_terminals[index]);
+}
+
+// CuShell dispatch rule:
+//
+//   shells[min(array<int, 10>{shells[0].depth, ..., shells[9].depth})]
+//       .push(commands);   // push does not expand; 9 -> 0
+//
+// There are exactly TERMINAL_COUNT (10) shells.  `depth` is the number of
+// queued commands.  Untargeted input goes to a minimum-depth shell; ties are
+// broken in round-robin order starting after the previous dispatch, wrapping
+// 9 -> 0.  The queue has a fixed capacity: a full shell rejects the push
+// instead of growing, and no extra shell is created.
 u32 choose_terminal()
 {
-    u32 best = g_round_robin % TERMINAL_COUNT;
-    u32 best_depth = queue_size(g_terminals[best]);
-    for (u32 offset = 1; offset < TERMINAL_COUNT; ++offset) {
-        const u32 index = (g_round_robin + offset) % TERMINAL_COUNT;
-        const u32 depth = queue_size(g_terminals[index]);
-        if (depth < best_depth) {
-            best = index;
-            best_depth = depth;
-            if (depth == 0) {
-                break;
-            }
+    u32 minimum = terminal_depth(0);
+    for (u32 index = 1; index < TERMINAL_COUNT; ++index) {
+        const u32 depth = terminal_depth(index);
+        if (depth < minimum) {
+            minimum = depth;
         }
     }
-    g_round_robin = (best + 1) % TERMINAL_COUNT;
-    return best;
+    for (u32 offset = 0; offset < TERMINAL_COUNT; ++offset) {
+        const u32 index = (g_round_robin + offset) % TERMINAL_COUNT;
+        if (terminal_depth(index) == minimum) {
+            g_round_robin = (index + 1) % TERMINAL_COUNT;
+            return index;
+        }
+    }
+    return 0;
 }
 
 void submit_line(char* line)

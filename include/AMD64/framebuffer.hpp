@@ -2,6 +2,7 @@
 
 #include "AMD64/bootinfo.hpp"
 #include "AMD64/types.hpp"
+#include "cufont.hpp"
 
 // Linear framebuffer primitives shared by the GUI. The console keeps its own
 // text renderer; this interface draws raw pixels and glyphs using the same
@@ -31,6 +32,11 @@ void line(isize x0, isize y0, isize x1, isize y1, u32 value);
 void draw_text(isize x, isize y, const char* text, u32 value,
                usize scale = 1);
 usize text_width(const char* text, usize scale = 1);
+
+// Selects a CuFont for draw_text/text_width; null restores the 10x16
+// console font.  The Font object must outlive its use.
+void set_text_font(const cufont::Font* font);
+const cufont::Font* text_font();
 
 } // namespace framebuffer
 } // namespace cu

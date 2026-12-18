@@ -68,7 +68,7 @@ extern "C" [[noreturn]] void kernel_main(cu::BootInfo* boot_info)
                         boot_info->memory_map_count,
                         static_cast<unsigned long long>(boot_info->memory_map_address));
 
-    if (!cu::dtb::parse_ok()) {
+    if (!cu::dtb::parse_ok() && !cu::dtb::external_handoff()) {
         cu::console::printf(
             "[warn] device tree parse failed (blob 0x%llx); using fallback map\n",
             static_cast<unsigned long long>(cu::dtb::last_blob()));

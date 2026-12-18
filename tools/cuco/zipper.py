@@ -15,6 +15,7 @@ from typing import Any
 
 from .cucm import build_cucm
 from .cuic import ICON_SIZES, build_cuic, validate_png
+from .cudv import build_cudv
 from .cupk import ICON_SIZES as CUPK_ICON_SIZES
 from .cupk import build_cupk
 from .errors import CucoError, ZipError
@@ -35,8 +36,8 @@ __all__ = [
     "FORMATS",
 ]
 
-FORMATS = ("zip", "mxa", "cucm", "cupk", "cuic")
-_MXA_SUFFIXES = {".mxa", ".cucm", ".cupk", ".cuic"}
+FORMATS = ("zip", "mxa", "cucm", "cupk", "cuic", "cudv")
+_MXA_SUFFIXES = {".mxa", ".cucm", ".cupk", ".cuic", ".cudv"}
 _FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 _FILE_ATTRIBUTE = (0o100644 & 0xFFFF) << 16
 
@@ -280,6 +281,32 @@ def _pack_cupk_directory(source: pathlib.Path) -> bytes:
     )
 
 
+def _pack_cudv_directory(source: pathlib.Path) -> bytes:
+    description = _read_text(source / "description", "CuDv description")
+    driver_text = _read_text(source / "driver.tab", "CuDv driver.tab")
+    x86 = [p for p in sorted((source / "x86_64").iterdir()) if p.is_file()]
+    arm = [p for p in sorted((source / "aarch64").iterdir()) if p.is_file()]
+    if len(x86) != 1 or len(arm) != 1:
+        raise CucoError("CuDv needs exactly one driver file per arch")
+    name = x86[0].stem
+    if arm[0].stem != name:
+        raise CucoError("CuDv driver names disagree")
+    resources = {}
+    resource_dir = source / "resource"
+    if resource_dir.is_dir():
+        for path in sorted(resource_dir.rglob("*")):
+            if path.is_file():
+                resources["resource/" + path.relative_to(resource_dir).as_posix()] = path.read_bytes()
+    meta = None
+    meta_path = source / "meta"
+    if meta_path.is_file():
+        meta = parse_key_value_text(_read_text(meta_path, "CuDv meta"), "CuDv meta")
+    return build_cudv(
+        name, description,
+        {"x86_64": x86[0].read_bytes(), "aarch64": arm[0].read_bytes()},
+        driver=driver_text, resources=resources, meta=meta)
+
+
 def _pack_cuic_directory(source: pathlib.Path) -> bytes:
     pngs: dict[int, bytes] = {}
     for size in ICON_SIZES:
@@ -322,6 +349,9 @@ def pack_directory(
     if chosen == "cuic":
         dst.write_bytes(_pack_cuic_directory(src))
         return dst
+    if chosen == "cudv":
+        dst.write_bytes(_pack_cudv_directory(src))
+        return dst
     raise CucoError(f"unsupported archive format {chosen!r}")  # pragma: no cover
 
 
@@ -347,7 +377,7 @@ def _detect(source: pathlib.Path) -> str:
         return "mxa"
     raise CucoError(
         f"cannot determine archive format of {source}; expected .zip, .mxa, "
-        ".cucm, .cupk or .cuic"
+        ".cucm, .cupk, .cuic or .cudv"
     )
 
 

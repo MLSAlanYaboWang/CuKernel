@@ -151,6 +151,24 @@ class ZipperTests(unittest.TestCase):
         cuco.unpack_archive(archive, destination)
         self.assertEqual((destination / "meta").read_text(), "artist=cuco")
 
+    def test_pack_cudv_directory(self):
+        directory = self.root / "cudv-src"
+        (directory / "x86_64").mkdir(parents=True)
+        (directory / "aarch64").mkdir()
+        (directory / "description").write_text("Demo driver",
+                                               encoding="utf-8")
+        (directory / "driver.tab").write_text("version=0.3\nkind=char\n",
+                                              encoding="utf-8")
+        (directory / "x86_64" / "demo.drv").write_bytes(b"x86")
+        (directory / "aarch64" / "demo.drv").write_bytes(b"arm")
+        archive = self.root / "demo.cudv"
+        cuco.pack_directory(directory, archive, "cudv")
+        parsed = cuco.parse_cudv(archive)
+        self.assertEqual(parsed["name"], "demo")
+        self.assertEqual(parsed["driver"]["version"], "0.3")
+        self.assertEqual(parsed["payloads"]["x86_64"], b"x86")
+        self.assertEqual(parsed["payloads"]["aarch64"], b"arm")
+
     def test_pack_infers_format_from_suffix(self):
         archive = self.root / "inferred.mxa"
         cuco.pack_directory(self.source, archive)

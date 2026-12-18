@@ -21,7 +21,7 @@ python tools/linker/culinker.py obj/ -o CuEx/app.cuex --entry _start
 | Format | Status |
 |--------|--------|
 | CuEx | writer/linker implemented by CuLinker |
-| CuDL | not implemented |
+| CuDL | `--dynamic --soname NAME` (PIE, exports/imports/dependencies) |
 | CuSL | not implemented |
 | CuKM | not implemented |
 
@@ -58,7 +58,7 @@ python tools/linker/culinker.py obj/ --defsym __bss_start=0x402000
 python tools/linker/culinker.py obj/ -o CuEx/app.cuex --keep-tree CuEx/app.tree
 
 # Link the current kernel objects as a kernel-image experiment
-python tools/linker/culinker.py build/obj \
+python tools/linker/culinker.py build/obj-amd64 \
   --entry kernel_entry \
   --image-base 0xFFFFFFFF80000000 \
   --allow-kernel-addresses \
@@ -80,6 +80,9 @@ Exit status is `0` on success, `2` on a link or validation error.
 | `--timestamp ISO` | MXA creation time; `now`, ISO 8601, or `SOURCE_DATE_EPOCH` |
 | `--keep-tree DIR` | write `root/...`, `seg/...`, and `layout.txt` |
 | `--allow-kernel-addresses` | permit non-PIE addresses outside the user canonical range |
+| `--dynamic`, `--cudl` | emit a CuDL (implies `--pie`, requires `--soname`) |
+| `--soname NAME` | CuDL soname used by `depend.tab` |
+| `--needed SONAME` | record a dependency and allow unresolved imports |
 | `--no-verify` | skip reopening the output with `MxaReader` |
 | `-v`, `--verbose` | print segment layout |
 | `-q`, `--quiet` | suppress progress output |
@@ -220,11 +223,12 @@ run: program exited with code 91
 With multiple data disks, `disks` shows which device maps to `/diskN`; use
 that path in `run`, for example `run /disk2/main.cuex`.
 
-The current kernel loader is non-PIE only: it rejects relocations, imports,
-and dependencies, maps segments at the linker's virtual addresses, places the
-user stack at 2 TiB, and supports only `int 0x80` `write` (1) and `exit` (0).
-NX is not enabled yet, so writable user pages remain executable even though
-the loader never creates a W+X segment.
+The Beta 1.2 kernel loader accepts PIE images, relocations, imports, exports,
+and dependencies.  A PIE CuEx is based at 1 TiB; CuDL libraries take 64 MiB
+slots at 1 TiB + 4 GiB.  The stack is at 2 TiB with `argc`/`argv` on entry,
+dependencies load from `/disk1/lib` and `/system/lib`, and the native Cu
+syscall table is available.  NX is not enabled yet, so writable user pages
+remain executable even though the loader never creates a W+X segment.
 
 Link user programs for this loader with a high image base and the large code
 model so no 32-bit absolute relocations remain:
@@ -250,7 +254,7 @@ the `u64 build_id`.
 
 ## Kernel objects
 
-The current `build/obj` objects are compiled with `-mcmodel=kernel` and assume
+The current `build/obj-amd64` objects are compiled with `-mcmodel=kernel` and assume
 high-half addresses. They cannot be linked as an ordinary user-mode CuEx at
 `0x400000`; a 32-bit relocation such as `__kernel_end + 0x7FF00FFF` intentionally
 relies on `0xFFFFFFFF80xxxxxx` arithmetic. Use

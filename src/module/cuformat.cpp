@@ -1,4 +1,5 @@
 #include "cuformat.hpp"
+#include "console.hpp"
 #include "heap.hpp"
 #include "lib.hpp"
 #include "types.hpp"
@@ -19,13 +20,23 @@ constexpr u8 CUEX_MAGIC[8] = {'C', 'U', 'E', 'X', 0, 0, 0, 0};
 constexpr u32 CUMF_MAGIC = 0x464D5543; // 'CUMF'
 constexpr u16 CUEX_FORMAT_VERSION = 1;
 constexpr u16 CUEX_KIND_EXECUTABLE = 1;
+constexpr u16 CUDL_KIND_LIBRARY = 2;
+constexpr u8 CUDL_MAGIC[8] = {'C', 'U', 'D', 'L', 0, 0, 0, 0};
 constexpr u16 CUEX_HEADER_SIZE = 64;
+constexpr u32 SYM_GLOBAL = 0x1;
+constexpr u32 SYM_WEAK = 0x2;
+constexpr u32 SYM_FUNC = 0x4;
+constexpr u32 SYM_OBJECT = 0x8;
 constexpr u16 CUEX_FLAG_SIGNED = 0x1;
 constexpr u16 CUEX_FLAG_PIE = 0x2;
 constexpr u16 CUEX_FLAG_STRIPPED = 0x4;
 constexpr u32 CUEX_MANIFEST_HEADER_SIZE = 96;
 constexpr u32 CUEX_SEGMENT_RECORD_SIZE = 40;
 constexpr u32 CUEX_SYMBOL_RECORD_SIZE = 32;
+constexpr u32 CUEX_RELOC_RECORD_SIZE = 32;
+constexpr u32 CUEX_IMPORT_RECORD_SIZE = 16;
+constexpr u32 CUEX_EXPORT_RECORD_SIZE = 16;
+constexpr u32 CUEX_DEPEND_RECORD_SIZE = 16;
 
 char g_error[192] = "no error";
 
@@ -83,6 +94,24 @@ const char* string_at(const u8* table, usize size, u32 offset)
         ++length;
     }
     return nullptr;
+}
+
+void copy_name(char* output, usize capacity, const char* source)
+{
+    usize index = 0;
+    if (source != nullptr) {
+        while (source[index] != '\0' && index + 1 < capacity) {
+            output[index] = source[index];
+            ++index;
+        }
+    }
+    output[index] = '\0';
+}
+
+bool valid_name(const char* name)
+{
+    return name != nullptr && name[0] != '\0' &&
+           strlen(name) < MAX_SYMBOL_NAME;
 }
 
 // ---------------------------------------------------------------------------
@@ -700,36 +729,124 @@ bool image_fail(Image& image, const char* message)
 
 } // namespace
 
+const char* symbol_name(const Image& image, u32 symbol)
+{
+    if (symbol >= image.symbol_count) {
+        return nullptr;
+    }
+    return image.symbols[symbol].name;
+}
+
+bool symbol_address(const Image& image, u32 symbol, u64 load_base,
+                    u64& address)
+{
+    address = 0;
+    if (symbol >= image.symbol_count) {
+        return false;
+    }
+    const Symbol& entry = image.symbols[symbol];
+    if (entry.segment == 0xFFFFFFFFU ||
+        entry.segment >= image.segment_count) {
+        return false;
+    }
+    address = load_base + image.segments[entry.segment].vaddr + entry.value;
+    return true;
+}
+
 bool find_symbol(const Image& image, const char* name, u64& address)
 {
     address = 0;
-    if (name == nullptr || image.symbol_count == 0 ||
-        image.manifest == nullptr) {
+    if (name == nullptr) {
         return false;
     }
     for (u32 index = 0; index < image.symbol_count; ++index) {
-        const usize offset = static_cast<usize>(image.symbol_table) +
-            static_cast<usize>(index) * CUEX_SYMBOL_RECORD_SIZE;
-        const u32 name_offset = read_u32(image.manifest, offset);
-        const u32 segment_index = read_u32(image.manifest, offset + 8);
-        const u64 value = read_u64(image.manifest, offset + 16);
-        const char* symbol_name = string_at(image.strings, image.strings_size,
-                                            name_offset);
-        if (symbol_name == nullptr || strcmp(symbol_name, name) != 0) {
+        const Symbol& symbol = image.symbols[index];
+        if (strcmp(symbol.name, name) != 0 ||
+            symbol.segment >= image.segment_count) {
             continue;
         }
-        if (segment_index >= image.segment_count) {
-            return false;
-        }
-        const Segment& segment = image.segments[segment_index];
+        const Segment& segment = image.segments[symbol.segment];
         if ((segment.flags & SEGMENT_EXEC) == 0 ||
-            value >= segment.mem_size) {
+            symbol.value >= segment.mem_size) {
             return false;
         }
-        address = segment.vaddr + value;
+        address = segment.vaddr + symbol.value;
         return true;
     }
     return false;
+}
+
+bool apply_relocations(const Image& image, u64 load_base,
+                       SymbolResolver resolver, void* resolver_context,
+                       RelocationWriter writer, void* writer_context)
+{
+    if (writer == nullptr) {
+        return false;
+    }
+    for (u32 index = 0; index < image.reloc_count; ++index) {
+        const Relocation& reloc = image.relocations[index];
+        if (reloc.segment >= image.segment_count) {
+            return false;
+        }
+        const Segment& segment = image.segments[reloc.segment];
+        const u64 place = load_base + segment.vaddr + reloc.offset;
+        u64 symbol_value = 0;
+        if (reloc.symbol != 0xFFFFFFFFU) {
+            if (reloc.symbol >= image.symbol_count) {
+                return false;
+            }
+            const Symbol& symbol = image.symbols[reloc.symbol];
+            if (!symbol_address(image, reloc.symbol, load_base,
+                                symbol_value)) {
+                bool resolved = false;
+                if (resolver != nullptr) {
+                    resolved = resolver(symbol.name, symbol_value,
+                                        resolver_context);
+                }
+                if (!resolved && (symbol.flags & SYM_WEAK) == 0) {
+                    return false;
+                }
+                if (!resolved) {
+                    symbol_value = 0;
+                }
+            }
+        }
+
+        u64 bytes = 0;
+        usize width = 4;
+        switch (reloc.type) {
+        case RELOC_RELATIVE64:
+            bytes = load_base + static_cast<u64>(reloc.addend);
+            width = 8;
+            break;
+        case RELOC_ABS64:
+            bytes = symbol_value + static_cast<u64>(reloc.addend);
+            width = 8;
+            break;
+        case RELOC_ABS32:
+            bytes = (symbol_value + static_cast<u64>(reloc.addend)) &
+                    0xFFFFFFFFULL;
+            width = 4;
+            break;
+        case RELOC_PC32:
+        case RELOC_PLT32: {
+            const i64 value = static_cast<i64>(symbol_value) + reloc.addend -
+                              static_cast<i64>(place);
+            if (value < -0x80000000LL || value > 0x7FFFFFFFLL) {
+                return false;
+            }
+            bytes = static_cast<u64>(value) & 0xFFFFFFFFULL;
+            width = 4;
+            break;
+        }
+        default:
+            return false;
+        }
+        if (!writer(place, &bytes, width, writer_context)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool extract_member(const u8* blob, usize size, const char* path, u8* out,
@@ -838,7 +955,9 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
         return false;
     }
 
-    if (memcmp(image.magic, CUEX_MAGIC, 8) != 0) {
+    const bool is_cuex = memcmp(image.magic, CUEX_MAGIC, 8) == 0;
+    const bool is_cudl = memcmp(image.magic, CUDL_MAGIC, 8) == 0;
+    if (!is_cuex && !is_cudl) {
         fail("CuEx: bad magic");
         if (error != nullptr) {
             *error = g_error;
@@ -859,15 +978,8 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
     const u16 sys = read_u16(image.magic, 46);
 
     if (magic_version != CUEX_FORMAT_VERSION || header_size != CUEX_HEADER_SIZE ||
-        kind != CUEX_KIND_EXECUTABLE) {
+        (kind != CUEX_KIND_EXECUTABLE && kind != CUDL_KIND_LIBRARY)) {
         fail("CuEx: unsupported header");
-        if (error != nullptr) {
-            *error = g_error;
-        }
-        return false;
-    }
-    if ((flags & CUEX_FLAG_PIE) != 0) {
-        fail("CuEx: PIE images are not supported by this loader");
         if (error != nullptr) {
             *error = g_error;
         }
@@ -924,11 +1036,21 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
         return false;
     }
 
+    if ((kind == CUEX_KIND_EXECUTABLE && !is_cuex) ||
+        (kind == CUDL_KIND_LIBRARY && !is_cudl)) {
+        fail("CuEx: magic and kind disagree");
+        if (error != nullptr) {
+            *error = g_error;
+        }
+        return false;
+    }
     image.kind = kind;
     image.flags = flags;
     image.abi = abi;
     image.arch = arch;
     image.sys = sys;
+    image.pie = (flags & CUEX_FLAG_PIE) != 0;
+    image.image_base = 0;
     image.entry_segment = entry_segment;
     image.entry_offset = entry_offset;
 
@@ -974,27 +1096,40 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
     const u32 reloc_count = read_u32(manifest, 36);
     const u32 reloc_table = read_u32(manifest, 40);
     const u32 import_count = read_u32(manifest, 44);
+    const u32 import_table = read_u32(manifest, 48);
     const u32 export_count = read_u32(manifest, 52);
+    const u32 export_table = read_u32(manifest, 56);
     const u32 dep_count = read_u32(manifest, 60);
+    const u32 dep_table = read_u32(manifest, 64);
     const u32 cap_count = read_u32(manifest, 68);
     const u32 manifest_abi = read_u32(manifest, 88);
 
     if (manifest_version != CUEX_FORMAT_VERSION ||
-        manifest_kind != CUEX_KIND_EXECUTABLE || manifest_total != manifest_size ||
+        manifest_kind != kind || manifest_total != manifest_size ||
         manifest_flags != 0 || manifest_string_size != string_size ||
         manifest_abi != 1) {
+        console::printf("cuformat: version=%u kind=%u total=%u size=%u "
+                        "flags=%u mstrings=%u strings=%u abi=%u\n",
+                        static_cast<unsigned>(manifest_version),
+                        static_cast<unsigned>(manifest_kind),
+                        static_cast<unsigned>(manifest_total),
+                        static_cast<unsigned>(manifest_size),
+                        static_cast<unsigned>(manifest_flags),
+                        static_cast<unsigned>(manifest_string_size),
+                        static_cast<unsigned>(string_size),
+                        static_cast<unsigned>(manifest_abi));
         return image_fail(image, "CuEx: malformed manifest header");
     }
     if (segment_count == 0 || segment_count > MAX_SEGMENTS) {
         return image_fail(image, "CuEx: invalid segment count");
     }
-    if (import_count != 0 || export_count != 0 || dep_count != 0 ||
-        cap_count != 0) {
-        return image_fail(image, "CuEx: imports, exports, dependencies, or "
-                                 "capabilities are not supported");
+    if (cap_count != 0) {
+        return image_fail(image, "CuEx: user capabilities are not supported");
     }
-    if (reloc_count != 0) {
-        return image_fail(image, "CuEx: relocations are not supported yet");
+    if (symbol_count > MAX_SYMBOLS || reloc_count > MAX_RELOCATIONS ||
+        import_count > MAX_IMPORTS || export_count > MAX_EXPORTS ||
+        dep_count > MAX_DEPENDENCIES) {
+        return image_fail(image, "CuEx: dynamic table exceeds the loader limit");
     }
     if (segment_table > manifest_size ||
         segment_count >
@@ -1007,12 +1142,38 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
              (manifest_size - symbol_table) / CUEX_SYMBOL_RECORD_SIZE)) {
         return image_fail(image, "CuEx: symbol table is out of bounds");
     }
-    (void)reloc_table;
+    if (reloc_count != 0 &&
+        (reloc_table > manifest_size ||
+         reloc_count >
+             (manifest_size - reloc_table) / CUEX_RELOC_RECORD_SIZE)) {
+        return image_fail(image, "CuEx: relocation table is out of bounds");
+    }
+    if (import_count != 0 &&
+        (import_table > manifest_size ||
+         import_count >
+             (manifest_size - import_table) / CUEX_IMPORT_RECORD_SIZE)) {
+        return image_fail(image, "CuEx: import table is out of bounds");
+    }
+    if (export_count != 0 &&
+        (export_table > manifest_size ||
+         export_count >
+             (manifest_size - export_table) / CUEX_EXPORT_RECORD_SIZE)) {
+        return image_fail(image, "CuEx: export table is out of bounds");
+    }
+    if (dep_count != 0 &&
+        (dep_table > manifest_size ||
+         dep_count >
+             (manifest_size - dep_table) / CUEX_DEPEND_RECORD_SIZE)) {
+        return image_fail(image, "CuEx: dependency table is out of bounds");
+    }
 
     image.segment_count = segment_count;
-    image.symbol_count = symbol_count;
+    image.symbol_count = 0;
     image.symbol_table = symbol_table;
     image.reloc_count = 0;
+    image.import_count = 0;
+    image.export_count = 0;
+    image.dependency_count = 0;
 
     for (u32 index = 0; index < segment_count; ++index) {
         const usize offset =
@@ -1059,6 +1220,17 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
         segment.align = align;
         segment.data = nullptr;
 
+        if (mem_size > MAX_IMAGE_BYTES) {
+            return image_fail(image, "CuEx: segment memory image is too large");
+        }
+        if (mem_size != 0) {
+            segment.data = static_cast<u8*>(
+                heap::allocate(static_cast<usize>(mem_size)));
+            if (segment.data == nullptr) {
+                return image_fail(image, "CuEx: out of memory for a segment");
+            }
+            memset(segment.data, 0, static_cast<usize>(mem_size));
+        }
         if (file_size != 0) {
             const MxaMember* member = find_member(archive, name);
             if (member == nullptr) {
@@ -1066,11 +1238,6 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
             }
             if (member->size != file_size) {
                 return image_fail(image, "CuEx: segment member size mismatch");
-            }
-            segment.data = static_cast<u8*>(
-                heap::allocate(static_cast<usize>(file_size)));
-            if (segment.data == nullptr) {
-                return image_fail(image, "CuEx: out of memory for a segment");
             }
             usize copied = 0;
             if (!read_member(archive, name, segment.data,
@@ -1081,6 +1248,150 @@ bool load(const u8* blob, usize size, Image& image, const char** error)
         }
     }
 
+    for (u32 index = 0; index < symbol_count; ++index) {
+        const usize offset = static_cast<usize>(symbol_table) +
+            static_cast<usize>(index) * CUEX_SYMBOL_RECORD_SIZE;
+        const u32 name_offset = read_u32(manifest, offset);
+        const u32 symbol_flags = read_u32(manifest, offset + 4);
+        const u32 symbol_segment = read_u32(manifest, offset + 8);
+        const u32 reserved = read_u32(manifest, offset + 12);
+        const u64 value = read_u64(manifest, offset + 16);
+        const u64 size = read_u64(manifest, offset + 24);
+        const char* name = string_at(image.strings, image.strings_size,
+                                     name_offset);
+        if (reserved != 0 || !valid_name(name) ||
+            (symbol_flags & ~(SYM_GLOBAL | SYM_WEAK | SYM_FUNC |
+                              SYM_OBJECT)) != 0) {
+            return image_fail(image, "CuEx: invalid symbol record");
+        }
+        Symbol& symbol = image.symbols[index];
+        copy_name(symbol.name, sizeof(symbol.name), name);
+        symbol.flags = symbol_flags;
+        symbol.segment = symbol_segment;
+        symbol.value = value;
+        symbol.size = size;
+        if (symbol_segment == 0xFFFFFFFFU) {
+            if (value != 0) {
+                return image_fail(image, "CuEx: undefined symbol has a value");
+            }
+        } else {
+            if (symbol_segment >= segment_count) {
+                return image_fail(image, "CuEx: symbol segment is out of bounds");
+            }
+            const u64 limit = image.segments[symbol_segment].mem_size;
+            if (value > limit || size > limit - value) {
+                return image_fail(image, "CuEx: symbol is outside its segment");
+            }
+        }
+    }
+    image.symbol_count = symbol_count;
+
+    for (u32 index = 0; index < reloc_count; ++index) {
+        const usize offset = static_cast<usize>(reloc_table) +
+            static_cast<usize>(index) * CUEX_RELOC_RECORD_SIZE;
+        const u32 type = read_u32(manifest, offset);
+        const u32 symbol = read_u32(manifest, offset + 4);
+        const u32 segment = read_u32(manifest, offset + 8);
+        const u32 reserved = read_u32(manifest, offset + 12);
+        const u64 target = read_u64(manifest, offset + 16);
+        const i64 addend = static_cast<i64>(read_u64(manifest, offset + 24));
+        if (reserved != 0 || type < RELOC_ABS64 || type > RELOC_RELATIVE64) {
+            return image_fail(image, "CuEx: invalid relocation record");
+        }
+        if (segment >= segment_count) {
+            return image_fail(image, "CuEx: relocation segment is out of bounds");
+        }
+        if (symbol != 0xFFFFFFFFU && symbol >= symbol_count) {
+            return image_fail(image, "CuEx: relocation symbol is out of bounds");
+        }
+        const u32 width = (type == RELOC_ABS64 || type == RELOC_RELATIVE64)
+                              ? 8U : 4U;
+        if (target > image.segments[segment].mem_size ||
+            width > image.segments[segment].mem_size - target) {
+            return image_fail(image, "CuEx: relocation target is out of bounds");
+        }
+        Relocation& reloc = image.relocations[index];
+        reloc.type = type;
+        reloc.symbol = symbol;
+        reloc.segment = segment;
+        reloc.offset = target;
+        reloc.addend = addend;
+    }
+    image.reloc_count = reloc_count;
+
+    for (u32 index = 0; index < import_count; ++index) {
+        const usize offset = static_cast<usize>(import_table) +
+            static_cast<usize>(index) * CUEX_IMPORT_RECORD_SIZE;
+        const u32 name_offset = read_u32(manifest, offset);
+        const u32 library_offset = read_u32(manifest, offset + 4);
+        const u32 import_flags = read_u32(manifest, offset + 8);
+        const u32 reserved = read_u32(manifest, offset + 12);
+        const char* name = string_at(image.strings, image.strings_size,
+                                     name_offset);
+        if (reserved != 0 || !valid_name(name) ||
+            (import_flags & ~1U) != 0) {
+            return image_fail(image, "CuEx: invalid import record");
+        }
+        Import& import = image.imports[index];
+        copy_name(import.name, sizeof(import.name), name);
+        import.library[0] = '\0';
+        if (library_offset != 0) {
+            const char* library = string_at(image.strings, image.strings_size,
+                                            library_offset);
+            if (!valid_name(library)) {
+                return image_fail(image, "CuEx: import library is invalid");
+            }
+            copy_name(import.library, sizeof(import.library), library);
+        }
+        import.weak = (import_flags & 1U) != 0;
+    }
+    image.import_count = import_count;
+
+    for (u32 index = 0; index < export_count; ++index) {
+        const usize offset = static_cast<usize>(export_table) +
+            static_cast<usize>(index) * CUEX_EXPORT_RECORD_SIZE;
+        const u32 name_offset = read_u32(manifest, offset);
+        const u32 symbol = read_u32(manifest, offset + 4);
+        const u32 export_flags = read_u32(manifest, offset + 8);
+        const u32 reserved = read_u32(manifest, offset + 12);
+        const char* name = string_at(image.strings, image.strings_size,
+                                     name_offset);
+        if (reserved != 0 || export_flags != 0 || !valid_name(name) ||
+            symbol >= symbol_count) {
+            return image_fail(image, "CuEx: invalid export record");
+        }
+        Export& entry = image.exports[index];
+        copy_name(entry.name, sizeof(entry.name), name);
+        entry.symbol = symbol;
+    }
+    image.export_count = export_count;
+
+    for (u32 index = 0; index < dep_count; ++index) {
+        const usize offset = static_cast<usize>(dep_table) +
+            static_cast<usize>(index) * CUEX_DEPEND_RECORD_SIZE;
+        const u32 name_offset = read_u32(manifest, offset);
+        const u32 min_version = read_u32(manifest, offset + 4);
+        const u32 depend_flags = read_u32(manifest, offset + 8);
+        const u32 reserved = read_u32(manifest, offset + 12);
+        const char* name = string_at(image.strings, image.strings_size,
+                                     name_offset);
+        if (reserved != 0 || min_version != 0 ||
+            (depend_flags & ~3U) != 0 || !valid_name(name)) {
+            return image_fail(image, "CuEx: invalid dependency record");
+        }
+        Dependency& dependency = image.dependencies[index];
+        copy_name(dependency.soname, sizeof(dependency.soname), name);
+        dependency.weak = (depend_flags & 1U) != 0;
+    }
+    image.dependency_count = dep_count;
+
+    if (entry_segment == 0xFFFFFFFFU) {
+        if (kind == CUEX_KIND_EXECUTABLE) {
+            return image_fail(image, "CuEx: executable has no entry point");
+        }
+        image.entry_address = 0;
+        return true;
+    }
     if (entry_segment >= segment_count) {
         return image_fail(image, "CuEx: entry segment is out of bounds");
     }

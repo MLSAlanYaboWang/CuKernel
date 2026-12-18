@@ -265,6 +265,15 @@ class OutExport:
 
 
 @dataclass
+class OutReloc:
+    rtype: int
+    segment: int
+    offset: int
+    addend: int = 0
+    symbol: int = 0xFFFFFFFF
+
+
+@dataclass
 class OutObject:
     name: str  # member path, for example object/foo.o
     data: bytes
@@ -285,6 +294,8 @@ class ConversionImage:
     symbols: list[OutSymbol] = field(default_factory=list)
     imports: list[OutImport] = field(default_factory=list)
     exports: list[OutExport] = field(default_factory=list)
+    relocs: list[OutReloc] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
     objects: list[OutObject] = field(default_factory=list)
     build_id: int = 0
     soname: str | None = None

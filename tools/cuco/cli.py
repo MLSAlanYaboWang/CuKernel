@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 from .cucm import ARCHITECTURES, build_cucm, parse_cucm
+from .cudv import build_cudv, parse_cudv
 from .cuic import ICON_SIZES, build_cuic, parse_cuic
 from .cupk import (
     ARCH_VALUES,
@@ -267,6 +268,49 @@ def _cmd_cuic_inspect(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# cudv
+# ---------------------------------------------------------------------------
+
+
+def _cmd_cudv_build(args: argparse.Namespace) -> int:
+    payloads = {"x86_64": _read(args.x86), "aarch64": _read(args.arm)}
+    driver = {}
+    for item in args.driver:
+        key, separator, value = item.partition("=")
+        if not separator or not key:
+            raise CucoError(f"--driver expects KEY=VALUE, got {item!r}")
+        driver[key] = value
+    resources = {}
+    for item in args.resource:
+        if "=" not in item:
+            raise CucoError(f"--resource expects PATH=FILE, got {item!r}")
+        path, source = item.split("=", 1)
+        resources[f"resource/{path.lstrip('/')}"] = _read(source)
+    blob = build_cudv(args.name, args.description, payloads,
+                      driver=driver, resources=resources)
+    _write(pathlib.Path(args.output), blob)
+    print(f"created {args.output} ({len(blob)} bytes)")
+    return 0
+
+
+def _cmd_cudv_inspect(args: argparse.Namespace) -> int:
+    info = parse_cudv(args.file)
+    if args.json:
+        print(_json({key: info[key] for key in
+                     ("name", "description", "driver", "meta",
+                      "member_names")}))
+        return 0
+    print(f"name: {info['name']}")
+    print(f"description: {info['description']}")
+    print(f"driver: {info['driver']}")
+    for arch, payload in info["payloads"].items():
+        print(f"{arch}: {len(payload)} bytes")
+    for path in info["resources"]:
+        print(f"resource: {path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # zip / pack
 # ---------------------------------------------------------------------------
 
@@ -408,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="cuco",
         description="CuKernel Beta 1.1.0 host toolkit: CuCm, CuSh, CuPk, CuIc, CuZipper, CuPackage.",
     )
-    parser.add_argument("--version", action="version", version="cuco 1.1.0")
+    parser.add_argument("--version", action="version", version="cuco 2026Y12M")
     groups = parser.add_subparsers(dest="group", required=True)
 
     # -- cucm -------------------------------------------------------------
@@ -480,6 +524,28 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("file")
     inspect.add_argument("--json", action="store_true")
     inspect.set_defaults(func=_cmd_cuic_inspect)
+
+    # -- cudv -------------------------------------------------------------
+    cudv = groups.add_parser("cudv", help="CuDv driver packages")
+    cudv_sub = cudv.add_subparsers(dest="action", required=True)
+    build = cudv_sub.add_parser("build", help="build a .cudv")
+    build.add_argument("output")
+    build.add_argument("--name", required=True)
+    build.add_argument("--description", required=True)
+    build.add_argument("--x86", required=True, metavar="FILE")
+    build.add_argument("--arm", required=True, metavar="FILE")
+    build.add_argument("--driver", action="append", default=[],
+                       metavar="KEY=VALUE")
+    build.add_argument("--resource", action="append", default=[],
+                       metavar="PATH=FILE")
+    build.set_defaults(func=_cmd_cudv_build)
+    inspect = cudv_sub.add_parser("inspect", help="inspect a .cudv")
+    inspect.add_argument("file")
+    inspect.add_argument("--json", action="store_true")
+    inspect.set_defaults(func=_cmd_cudv_inspect)
+    verify = cudv_sub.add_parser("verify", help="verify a .cudv")
+    verify.add_argument("file")
+    verify.set_defaults(func=_cmd_cudv_inspect)
 
     # -- zipper -----------------------------------------------------------
     zip_parser = groups.add_parser("zip", help="create a .zip")

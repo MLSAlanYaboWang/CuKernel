@@ -13,10 +13,13 @@ token containing spaces; `\"` and `\\` are the only escapes.
 ## Variables
 
 ```
-set NAME VALUE          assign; VALUE may be quoted and may use $NAME
-unset NAME
-echo TEXT               expand variables and print
+Set NAME VALUE          assign; VALUE may be quoted and may use $NAME
+Unset NAME
+Echo TEXT               expand variables and print
 ```
+
+Command names and keywords are canonical with an uppercase first letter;
+matching is case-insensitive for legacy scripts.
 
 Expansion recognises `$NAME`, `${NAME}`, and `$$` (a literal `$`).  Unknown
 variables expand to the empty string.  Built-ins:
@@ -27,17 +30,17 @@ variables expand to the empty string.  Built-ins:
 | `ARCH` | `x86_64` or `aarch64` |
 | `SYS` | `cu` (native), `posix`, or `nt` |
 | `USER` | current account name |
-| `OS_VERSION` | `1.1.0` |
+| `OS_VERSION` | `2026Y12M` |
 
 ## Control
 
 ```
-if exist PATH COMMAND...
-if not exist PATH COMMAND...
-if equal A B COMMAND...
-if notequal A B COMMAND...
-call PATH [args]        run a nested .cush (depth <= 8)
-exit [CODE]             stop the script
+If Exist PATH COMMAND...
+If Not Exist PATH COMMAND...
+If Equal A B COMMAND...
+If NotEqual A B COMMAND...
+Call PATH [args]        run a nested .cush (depth <= 8)
+Exit [CODE]             stop the script
 ```
 
 `COMMAND` is the rest of the line after the condition.  A false condition
@@ -47,8 +50,10 @@ skips the line.  A missing `call` target is an error.
 
 Any other line is a command invocation: the first token is resolved by the
 shell and the remainder is passed as the argument string.  Resolution is
-described in `CUCM.md`.  Shell intrinsics (`set`, `unset`, `echo`, `cd`,
-`if*`, `call`, `exit`) are always available and are not listed in `Help`.
+described in `CUCM.md`.  Shell intrinsics (`Set`, `Unset`, `Echo`, `Cd`,
+`If`, `Call`, `Exit`) are always available and are not listed in `Help`.
+Canonical names start with an uppercase letter; matching is
+case-insensitive.
 
 ## AutoRun
 

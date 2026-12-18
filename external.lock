@@ -1,13 +1,13 @@
 {
   "format": 1,
-  "version": "1.1.0B",
+  "version": "2026Y12M",
   "core_abi": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "module_abi": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "slot_table": 1,
   "repositories": {
@@ -20,5 +20,5 @@
       "commit": "180092ad4fc99de9e3b7957c8f89fb101f2ffd96"
     }
   },
-  "module_bundle_sha256": "beb9954d9f6256e9d9848b222ac4ddc4946e37c61ce9c8f43a92d097e69b2e28"
+  "module_bundle_sha256": "b50b36cf8de6a9d16ed84e4150094f43f642074d12c35090e73517fabc7b6ffd"
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "AMD64/types.hpp"
+#include "types.hpp"
 
 namespace cu {
 namespace console {

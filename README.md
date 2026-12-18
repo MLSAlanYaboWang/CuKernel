@@ -6,16 +6,69 @@ handoff, the transition to long mode, the core CPU descriptor tables,
 interrupt delivery, basic devices, and a small physical frame allocator;
 **stage 2** adds a kernel-owned page-table API, a page-backed kernel heap, a
 block layer, and a FAT32/VFAT filesystem. The AArch64 target is a bring-up
-port that boots under QEMU `virt`, parses the device tree, runs from a
-48-bit identity map, installs exception vectors, and reuses the shared heap,
-page-table, FAT32, file, and shell modules over a virtio-mmio block device.
+port that boots under QEMU `virt` either directly with a device tree or
+through AArch64 UEFI `BOOTAA64.EFI`, runs from a 48-bit identity map,
+installs exception vectors, and reuses the shared heap, page-table, FAT32,
+file, shell, framebuffer, and desktop modules over virtio-mmio devices.
 
 The AMD64 kernel is written for `x86_64-unknown-none-elf`. It has no host C
 library, no C++ runtime, no external kernel sources, and no third-party
 bootloader. Both BIOS and UEFI boot paths are supported, and the build emits
 bootable ISO images for each. The AArch64 kernel is written for
 `aarch64-unknown-none-elf`. The build emits a Linux-style Image that QEMU
-boots with the device tree pointer in `x0`, plus an ELF for symbols and maps.
+boots with the device tree pointer in `x0`, a UEFI PE/COFF application with
+an ESP and ISO, plus an ELF for symbols and maps.
+
+## Cooper 2026Y12M
+
+The 2026Y12M release (codename **Cooper**) packages the desktop, CuFont/TrueType
+and CuShell/ABI standardization work:
+
+- **Slot API/ABI**: [`docs/SLOT_API_ABI.md`](docs/SLOT_API_ABI.md) documents
+  every fixed slot (0..21) and the reserved slots 22..31; 
+  [`docs/MODULE_ABI.md`](docs/MODULE_ABI.md) is the normative core/module
+  boundary; [`docs/SLOT_SYMBOLS.md`](docs/SLOT_SYMBOLS.md) lists reserved and
+  occupied symbol names per slot.
+- **CuShell**: command names are canonical with an uppercase first letter
+  (lookup stays case-insensitive); CuSh keywords are `Set`, `Unset`, `Echo`,
+  `If`, `Call`, `Exit`, `Cd`, `Run`.  Untargeted commands are pushed to the
+  minimum-depth shell among the fixed 10 shells; push never expands a queue and
+  round-robin wraps `9 -> 0`.  See [`docs/CUSHELL.md`](docs/CUSHELL.md).
+- **Desktop & fonts**: shared AMD64/AArch64 desktop, `Courier.CuFt` 8x16, and
+  TrueType `.ttf` loading.
+- Kernel banner: `CuKernel 2026Y12M (Cooper)`; `$OS_VERSION` is `2026Y12M`.
+
+## Beta 1.2.0 — desktop and dynamic images
+
+Beta 1.2.0 completes the user-mode image path and adds the first desktop
+assets:
+
+- **argv**: CuEx images start with a native `argc`/`argv` stack vector on
+  AMD64 and AArch64; `Run`, `Spawn`, and CuCm dispatch pass real arguments.
+- **PIE and CuDL**: `RELATIVE64`, `ABS64`, `ABS32`, `PC32`, and `PLT32`
+  relocations; import, export, and dependency tables; recursive CuDL loading
+  from `/disk1/lib` and `/system/lib`; weak-symbol handling; cycle detection.
+  CuDL imports are bound, not just recorded.
+- **CuFont**: CuFont v1 (`.cufo`), raw 8x16 binary **CuFt**
+  (`Courier.CuFt`, 16 bytes per character for 0x00..0xFF), and TrueType
+  `.ttf` loading with on-load glyph rasterization and proportional advances.
+- **Desktop**: shared AMD64/AArch64 compositor with icon pack loading
+  (`resource/*.cuic` from `cudesktop.cukm`), Start menu, taskbar clock,
+  drag/raise/minimize/maximize/close windows, three clickable themes, and
+  live System/Files/Network/Controls apps.  Desktop fonts load from
+  `Courier.CuFt` or `desktop.ttf` on `/disk1` when present.
+- **CuDv and CuDriver**: the `.cudv` dual-architecture driver package, the
+  kernel `drivers` registry, and the optional `cu.driver` standard module.
+- **CuInstaller**: an on-demand CuKM (slot 21, not in the boot bundle).
+  `LoadModule CuInstaller` takes over the console, formats a target data
+  disk as CuFS, copies the live `/disk1` tree, and writes
+  `system/install.log`.
+- **Tests**: `tests/dynamic/` is an end-to-end PIE + CuDL fixture that also
+  prints `argc`/`argv`.
+
+The full plan and status are in [`docs/BETA-1.2.0.md`](docs/BETA-1.2.0.md).
+AArch64 now has a UEFI GOP loader and framebuffer desktop; see the plan and
+status there.
 
 ## Beta 1.1.0 — CooperOS MVP
 
@@ -64,6 +117,10 @@ python build.py --arch aarch64 --test
 python -m unittest discover -s tools/cuco/tests -v
 python tools/cufs/selftest.py
 python tools/binarycast/selftest.py
+python tools/linker/selftest.py
+python tools/cufont/selftest.py
+python tests/dynamic/run_test.py
+python tests/drivers/run_test.py
 ```
 
 ## Beta v1 modularization (0.3.0B)
@@ -150,15 +207,15 @@ Verified in QEMU 6.2.0 with a 256 MiB PC using SeaBIOS and EDK2:
 - FAT32 file writes with cluster-chain growth, truncate/extend, directory-entry
   updates, both FAT copies, and FSInfo free-space accounting
 - kernel `File` object supporting read, write, seek, and truncate, plus
-  `format`, `disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
-  `mkdir`, `rmdir`, `mkfile`, `rmfile`, `write`, `append`, `cat`, and
-  `disktest` shell commands
+  `Format`, `Disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
+  `Mkdir`, `Rmdir`, `MkFile`, `RmFile`, `Write`, `Append`, `Cat`, and
+  `DiskTest` shell commands
 - hard-disk read/write self-test that writes 8 KiB, unmounts and remounts,
   verifies every byte, truncates, extends, and re-verifies across remounts
-- interactive serial/display shell (`help`, `info`, `mem`, `vm`, `heap`,
-  `format`, `disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
-  `mkdir`, `rmdir`, `mkfile`, `rmfile`, `write`, `append`, `cat`, `run`,
-  `sector`, `disktest`, `ticks`, `clear`, `reboot`, `halt`, plus the `Gui`
+- interactive serial/display shell (`Help`, `Info`, `Mem`, `Vm`, `Heap`,
+  `Format`, `Disks`, `ListDirectories`, `ListFiles`, `FileSystemTree`,
+  `Mkdir`, `Rmdir`, `MkFile`, `RmFile`, `Write`, `Append`, `Cat`, `Run`,
+  `Sector`, `DiskTest`, `Ticks`, `Clear`, `Reboot`, `Halt`, plus the `Gui`
   desktop)
 - warm kernel reload (`ReloadKernel [path]`) on both targets: the new image
   restarts the kernel in place and automatically refreshes the boot record
@@ -166,7 +223,7 @@ Verified in QEMU 6.2.0 with a 256 MiB PC using SeaBIOS and EDK2:
   reparses the device tree) before reinitializing every subsystem
 - CuEx user-mode execution path: kernel-side MXA/CuEx reader, a per-process
   user PML4 with 4 KiB mappings, ring-3 entry through `IRETQ`, and `int 0x80`
-  `exit`/`write` syscalls; `run /disk1/app.cuex` loads and executes the image
+  `exit`/`write` syscalls; `Run /disk1/app.cuex` loads and executes the image
 
 ### AArch64 bring-up status
 
@@ -190,20 +247,25 @@ Verified in QEMU 11.1.0 with `-machine virt,gic-version=2 -cpu cortex-a57`:
 - CuMemory binds the module heap exactly like AMD64
 - PSCI system reset
 
-The AArch64 target does not yet provide a framebuffer, PS/2 input, UEFI
-loading, ACPI, or SMP. It executes from the identity map; the higher-half
-constant is published in `BootInfo` and used for the heap and module windows.
+The AArch64 target now boots through UEFI (`BOOTAA64.EFI`) with a GOP
+framebuffer and a view-only desktop.  It still has no PS/2 or USB pointer,
+ACPI, or SMP.  The direct `-kernel` path has no framebuffer and stays serial
+only.  It executes from the identity map; the higher-half constant is
+published in `BootInfo` and used for the heap and module windows.
 
 ### Scope boundaries
 
 Stage 2 currently covers the page-table API, the kernel heap, both firmware
 boot paths, block storage, FAT32 and native CuFS volumes, a network stack,
 kernel threads and user processes, and the CuEx/PoEx user-mode path on both
-architectures. The loader rejects PIE images, relocations, imports, and
-dependencies; it maps non-PIE segments at 1 TiB, places the user stack at
-2 TiB, and implements the native Cu syscall table (exit, write, open, read,
-close, seek, stat, args, mkdir, unlink, list, getcwd, chdir, ticks, sleep,
-getpid, arch, sys, rename, truncate). NX is disabled because the kernel's
+architectures. The loader accepts PIE and fixed-base images, applies
+`RELATIVE64`/`ABS64`/`ABS32`/`PC32`/`PLT32` relocations, resolves imports and
+exports, loads CuDL dependencies recursively, places a native `argc`/`argv`
+stack at 2 TiB, and implements the native Cu syscall table (exit, write,
+open, read, close, seek, stat, args, mkdir, unlink, list, getcwd, chdir,
+ticks, sleep, getpid, arch, sys, rename, truncate). PIE executables are based
+at 1 TiB and CuDL libraries at 1 TiB + 4 GiB. NX is disabled because the
+kernel's
 inherited page tables have not been audited for bit 63, so writable user pages
 are still executable; the loader does not create a W+X segment. There is no
 preemptive user scheduler or user page-fault mapper. The build produces a raw BIOS disk image, a
@@ -256,6 +318,7 @@ instead, boot a `q35` machine with
 
 ```sh
 python build.py --arch aarch64 --test-reload  # AArch64 reload test
+python build.py --arch aarch64 --test-uefi-aarch64  # AArch64 UEFI + GOP test
 python build.py --clean         # remove build products
 ```
 
@@ -277,6 +340,7 @@ mingw32-make test-reload
 mingw32-make aarch64
 mingw32-make run-aarch64
 mingw32-make test-aarch64
+mingw32-make test-uefi-aarch64
 mingw32-make test-reload-aarch64
 mingw32-make clean
 ```
@@ -287,14 +351,18 @@ mingw32-make clean
 dist/BIOS/CuKernel.img         bootable raw BIOS disk image (1.44 MiB)
 dist/BIOS/CuKernel.elf         ELF64 with symbols
 dist/BIOS/CuKernel.map         linker map
-dist/UEFI/BOOTX64.EFI          UEFI PE/COFF application
+dist/UEFI/BOOTX64.EFI          AMD64 UEFI PE/COFF application
+dist/UEFI/BOOTAA64.EFI         AArch64 UEFI PE/COFF application
+dist/UEFI/CuKernel-aarch64-esp.img  AArch64 FAT16 EFI System Partition
 dist/UEFI/CuKernel-esp.img     FAT16 EFI System Partition
 build/data.img                   64 MiB data disk for /disk1
 dist/ISO/BIOS/CuKernel.iso     BIOS El Torito ISO
-dist/ISO/UEFI/CuKernel.iso     UEFI El Torito ISO
+dist/ISO/UEFI/CuKernel.iso     AMD64 UEFI El Torito ISO
+dist/ISO/UEFI/CuKernel-aarch64.iso  AArch64 UEFI El Torito ISO
 dist/AArch64/CuKernel.img      AArch64 Linux-style Image for QEMU -kernel
 dist/AArch64/CuKernel.elf      AArch64 ELF with symbols
 dist/AArch64/CuKernel.map      AArch64 linker map
+dist/desktop/cudesktop.cukm     CuDesktop launcher and CuIc icon resources
 ```
 
 Boot the raw image manually with:
@@ -342,7 +410,20 @@ tools/vendor/QEMU/qemu-aarch64/qemu-system-aarch64.exe \
   -serial stdio -display none
 ```
 
-On Windows, `run-aarch64.bat` wraps this command. It builds
+Boot the AArch64 UEFI ESP under the bundled EDK2 AArch64 firmware:
+
+```sh
+tools/vendor/QEMU/qemu-aarch64/qemu-system-aarch64.exe \
+  -machine virt,gic-version=2 -cpu cortex-a57 -m 256M \
+  -drive if=pflash,format=raw,readonly=on,file=tools/vendor/QEMU/qemu-aarch64/share/edk2-aarch64-code.fd \
+  -drive if=none,id=esp,file=build/uefi-aarch64/esp.img,format=raw \
+  -device virtio-blk-device,drive=esp \
+  -drive if=none,id=data0,file=build/data.img,format=raw \
+  -device virtio-blk-device,drive=data0 \
+  -device ramfb -serial stdio -display none
+```
+
+On Windows, `run-aarch64.bat` wraps the direct `-kernel` command. It builds
 `dist/AArch64/CuKernel.img` if it is missing, creates a blank
 `build/data.img` if needed, and accepts an optional data image or VMDK:
 
@@ -351,8 +432,9 @@ run-aarch64.bat
 run-aarch64.bat build\data.vmdk
 ```
 
-The AArch64 port has no framebuffer, so its output stays on the serial
-console.
+On the direct `-kernel` path the AArch64 port has no framebuffer, so its
+output stays on the serial console.  The UEFI path supplies a GOP
+framebuffer for the desktop; the shell itself remains on PL011 serial.
 
 `build/data.img` starts blank. At the shell, run `format diskN` to create and
 mount the Nth non-boot disk at `/diskN`; every non-boot disk with a valid
@@ -378,7 +460,7 @@ Each release carries a channel letter:
 | W | waxed copper | long-term support |
 | Z | bronze | archival |
 
-The current tree is **0.2.0A** (alpha, internal testing).
+The current tree is **2026Y12M** (Cooper, beta channel B, public testing).
 
 ## Boot chain
 
@@ -472,6 +554,15 @@ frame allocator, mirrors the identity map with 1 GiB blocks, enables TTBR1 for
 the top-half heap window, and runs the same mapping, splitting, and unloading
 self-test shape as the AMD64 port. The ELF is linked at its physical address,
 so execution continues from the identity map after the tables are replaced.
+
+The AArch64 UEFI path (`src/boot/UEFI/aarch64_loader.cpp`) embeds the flat
+kernel in `BOOTAA64.EFI`, copies it to `0x40100000`, queries GOP, converts the
+UEFI memory map to the same E820-shaped records, calls `ExitBootServices`,
+builds a 4 KiB-granule identity table, and enters the kernel with `x0`
+pointing at `BootInfo`. `aarch64_early_main` recognizes the `CuK1` magic and
+skips the device-tree path. `vmm::initialize()` maps the GOP framebuffer as
+device memory, so the shared desktop and CuFont renderer work on both
+architectures.
 
 ### Kernel entry (`src/module/AMD64/entry.asm`)
 
@@ -646,14 +737,21 @@ disabled, and re-applies that mapping after it rebuilds the page tables for
 long mode. `vmm::initialize()` then adds 4 KiB cache-disabled mappings in the
 kernel-owned PML4 before switching `CR3`, so the console starts writing during
 early boot and keeps working after the page tables are replaced. The AArch64
-port uses a PL011 serial console with ANSI color escapes and no framebuffer.
+port uses a PL011 serial console with ANSI color escapes; the UEFI path adds
+a GOP framebuffer used by the desktop, while the shell stays on serial.
 
 ## GUI
 
-`GUI` (or `Gui`) is a shell meta-command that switches to a small desktop
-drawn through `framebuffer.cpp`. The top bar shows the handoff resolution and
-the taskbar lists both windows; the System window reports the display, pointer,
-and boot ABI, and the Controls window is a short usage card.
+`GUI` (or `Gui`) is a shell meta-command that switches to the CooperOS
+desktop drawn through the shared `gui.cpp` compositor on both architectures.
+The top bar shows the desktop title, active theme, and handoff resolution;
+the taskbar carries a Start menu (System, Files, Network, Controls, Exit to
+CuShell), task buttons, and an uptime clock.  Windows are draggable,
+raisable, minimizable, maximizable, and closable.  The System window reports
+display, pointer, loaded font, console, kernel, and boot ABI; Files lists
+`/disk1`; Network shows device/IP/frame counters; Controls switches between
+Midnight, Dawn, and Forest themes.  Icons come from `cudesktop.cukm`
+(`resource/*.cuic`) with built-in fallback tiles.
 
 - Mouse: the 8042 auxiliary port streams three-byte packets on IRQ12, and a
   USB HID mouse is polled through UHCI or xHCI. Boot mice send relative
@@ -844,43 +942,49 @@ timer is enabled at 100 Hz, and PSCI `SYSTEM_RESET` handles `reboot`.
 The shell reads both COM1 and the PS/2 keyboard. It supports line editing with
 backspace, preserves shift/caps-lock behavior, and ignores extended keys.
 
-Paths are built from whitespace-separated components, so `mkdir . a` creates
-`./a` and `mkdir .. a` creates `../a`. Quote a component that contains spaces,
-for example `mkdir "/disk1/Hello Directory"`. `.` is the current directory,
+Paths are built from whitespace-separated components, so `Mkdir . a` creates
+`./a` and `Mkdir .. a` creates `../a`. Quote a component that contains spaces,
+for example `Mkdir "/disk1/Hello Directory"`. `.` is the current directory,
 `..` is its parent, and `...` is a writable in-memory cache file belonging to
 that directory. The cache is not stored on FAT32, does not appear in
 `ListFiles` or `FileSystemTree`, and disappears when the shell exits. Commands
-that take more than one path (`cp`,
-`mv`, `write`, `append`) consume one token per path, so quote names that
+that take more than one path (`Cp`,
+`Mv`, `Write`, `Append`) consume one token per path, so quote names that
 contain spaces there.
 
+Canonical command names start with an uppercase letter; matching is
+case-insensitive for legacy scripts.  Ten fixed shells (0..9) run command
+queues; untargeted lines are pushed to a minimum-depth shell (push never
+expands a queue, round-robin ties wrap `9 -> 0`).  See `docs/CUSHELL.md`.
+
 ```text
-help    show this command list
-info    boot information and kernel version
-mem     firmware memory map and allocator state
-vm      page tables, CR3, and kernel address translations
-heap    kernel heap usage and free-list statistics
-format  format diskN and mount it at /diskN
-disks   list block devices and mounted volumes
+Help    show this command list
+Info    boot information and kernel version
+Mem     firmware memory map and allocator state
+Vm      page tables, CR3, and kernel address translations
+Heap    kernel heap usage and free-list statistics
+Format  format diskN and mount it at /diskN
+Disks   list block devices and mounted volumes
 ListDirectories  list directories in a path
 ListFiles        list files in a path with their full paths
 FileSystemTree   print a recursive directory tree
 ListTasks        list background tasks
 ListConnects     list UDP connections
-mkdir   create a directory
-rmdir   remove an empty directory
-mkfile  create an empty file
-rmfile  remove a file
-write   create/overwrite a file: write PATH TEXT
-append  append text to a file: append PATH TEXT
-cat     print a file: cat PATH
-disktest run the hard-disk read/write self-test
-ticks   PIT ticks and elapsed wall time
-clear   clear the text console
+Mkdir   create a directory
+Rmdir   remove an empty directory
+MkFile  create an empty file
+RmFile  remove a file
+Write   create/overwrite a file: Write PATH TEXT
+Append  append text to a file: Append PATH TEXT
+Cat     print a file: Cat PATH
+DiskTest run the hard-disk read/write self-test
+Ticks   PIT ticks and elapsed wall time
+Clear   clear the text console
 Gui     open the VBE/GOP desktop; Esc returns to the shell
 ReloadKernel [path]  warm-reload the kernel and refresh boot data
-reboot  reset the machine through the keyboard controller
-halt    stop the processor
+Reboot  reset the machine through the keyboard controller
+Halt    stop the processor
+Wait    drain all ten shell queues; Terminals / Ps lists them
 ```
 
 ## Kernel hot reload
@@ -1040,6 +1144,28 @@ path, so the source file is stable while it is staged.
   kernel and publishes no kernel LBA, so the read from LBA 65 failed the
   signature check and the reload fell back to the running image; the new
   kernel still reported the refreshed map at `0x10000`.
+- Beta 1.2: `tests/dynamic/app.cuex` plus `libtest.cudl` booted from a FAT32
+  data image and printed `argc=3`, `argv[0]=/disk1/app.cuex`,
+  `argv[1]=alpha`, `argv[2]=beta`, and `dynamic: lib value=47`, then exited
+  with code 47. This exercises PIE relocations, the dependency loader, import
+  binding, and the argument stack in one run.
+- Beta 1.2: `Gui` loaded `cudesktop.cukm` from the data volume, reported the
+  icon pack, and a QEMU screendump showed the Courier 9x16 window text and the
+  four `.cuic` icons (System, Files, Network, Controls).
+- Beta 1.2: the kernel bundle grew to 21 images; `modules` reported 21 and
+  `modtest` reported 20 passes, including `cu.driver` and the optional
+  `cu.hello` probe.
+- Beta 1.2: `drivers` scanned a `demo.cudv` package and printed its name,
+  version, architecture, payload size, and description.
+- `python tools/cufont/selftest.py` validates Courier.CuFt (4096 bytes,
+  blank controls/space, glyph shapes, embedded copy match), the Courier 9x16
+  metrics and two-plane merge, and canonical `.cufo` bytes.
+- Beta 1.2 CuInstaller: `LoadModule CuInstaller` took over the console,
+  listed the disks, formatted a 64 MiB target as CuFS, copied `/disk1`
+  (`CuInstaller.cukm`, `AutoRun.cush`, `system/readme.txt`, `settings.cfg`,
+  `users.tab`), wrote `system/install.log`, and returned to the shell.  A
+  second boot of the target volume listed the copied tree and printed
+  `hello from installer source`.
 
 ## Debugging boot
 
@@ -1123,10 +1249,11 @@ its own output with `MxaReader`, and can also unfold the member tree:
 python tools/linker/culinker.py obj/ -o CuEx/app.cuex --entry _start
 ```
 
-CuEx is implemented at the writer/linker level and by a minimal kernel-side
-reader/loader. `tools/binarycast` converts ELF/PE/ar inputs to CuEx, CuDL and
-CuSL, and `tools/cutool` / `tools/popack` write CuKM/CuMB and PoEx/PoDL. CuDL
-imports are recorded but not bound; PIE/relocation support remains limited.
+CuEx and CuDL are implemented at the writer/linker level and by the
+kernel-side reader/loader. `tools/binarycast` converts ELF/PE/ar inputs to
+CuEx, CuDL and CuSL, and `tools/cutool` / `tools/popack` write CuKM/CuMB and
+PoEx/PoDL. PIE images, relocations, imports, exports, and dependencies are
+loaded and bound; PE IAT slots carry `ABS64` relocations for binding.
 
 `tools/images/fat32_put.py` creates a FAT32 data image (using the same MBR/FAT
 layout as `fat32::format`) and injects CuEx files into it. Each attached data
@@ -1154,31 +1281,34 @@ hello from a CuEx C++ program
 run: program exited with code 91
 ```
 
-The current loader is deliberately narrow: it accepts non-PIE CuEx images with
-no relocations, imports, or dependencies; maps segments at the linker base
-(1 TiB for the example) and the stack at 2 TiB; and implements the native
-file/console syscall table described in `sdk/include/cu/syscall.h`. NX is disabled until the inherited kernel page
+The loader maps PIE executables at 1 TiB, CuDL libraries at 1 TiB + 4 GiB,
+and the initial stack with `argc`/`argv` at 2 TiB. It applies relocations
+after every dependency is mapped, resolves imports across loaded images, and
+implements the native file/console syscall table described in
+`sdk/include/cu/syscall.h`. NX is disabled until the inherited kernel page
 tables are audited for bit 63; the loader still never creates a W+X segment.
 The kernel-side MXA reader checks container bounds, offsets, and raw block
 lengths, but it does not verify the SHA-256 digests yet. See
-[`tools/linker/README.md`](tools/linker/README.md) for the host
-side and the example under `tests/cuex/Cpp/`.
+[`tools/linker/README.md`](tools/linker/README.md) for the host side, the
+static example under `tests/cuex/Cpp/`, and the PIE + CuDL example under
+`tests/dynamic/`.
 
 ## Next stage
 
 1. Turn the current loader into an address-space object: arbitrary user bases,
-   demand-mapped user pages, an initial stack with `argc`/`argv`/`envp`, and
-   teardown after a user fault.
-2. Enable NX after auditing the inherited page tables; add CuEx relocations,
-   PIE images, and CuDL import/dependency binding.
+   demand-mapped user pages, a full `envp`/aux vector, and teardown after a
+   user fault.
+2. Enable NX after auditing the inherited page tables; add GOT-based PIC
+   relocations and a lazy PLT.
 3. Add kernel threads and a preemptive scheduler; then user-level processes and
    threads.
 4. Add APIC/IOAPIC, SMP startup, per-CPU state, and locking; then multicore
    scheduling.
 5. Add serial RX interrupts (removing the shell's active polling), FAT32
    writes/rename/timestamps, and persistent filesystem image tooling.
-6. Grow the AArch64 port: framebuffer and text console, UEFI/ACPI boot, GICv3
-   and interrupt-driven virtio, SMP startup, and the same user-mode stages as
+6. Grow the AArch64 port: a framebuffer text console, pointer/input devices,
+   ACPI, GICv3 and interrupt-driven virtio, SMP startup, and the same
+   user-mode stages as
    AMD64.
 
 ## Originality

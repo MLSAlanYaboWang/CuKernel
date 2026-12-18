@@ -1,7 +1,10 @@
 # CuCm v1 — command module
 
 A CuCm is a multi-architecture command packaged in an MXA container.  The
-file extension is `.cucm`; the command name is the file stem.
+file extension is `.cucm`; the command name is the file stem.  In Cooper
+2026Y12M the canonical command name starts with an uppercase letter (for
+example `Help.cucm`, `Cudesktop.cucm`); CuShell resolves names
+case-insensitively and selects the member from the actual file stem.
 
 ## Layout
 
@@ -10,8 +13,13 @@ file extension is `.cucm`; the command name is the file stem.
   description                UTF-8 text, one line, required
   x86_64/<name>.bin          CuEx or PoEx payload, required
   aarch64/<name>.bin         CuEx or PoEx payload, required
+  resource/<path>            optional resources (CuIc icons, data)
   meta                       optional key=value text
 ```
+
+`cudesktop.cukm` uses `resource/<name>.cuic` members for the desktop icon
+set.  The kernel compositor enumerates those members and draws the raw
+`CUIR` pixels; the CuCm payload remains a valid launcher stub.
 
 All architectures are mandatory: a CuCm that cannot run on the current
 machine is rejected rather than silently ignored.  The payload member may

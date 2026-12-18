@@ -110,6 +110,20 @@ void fill_boot_info(void* device_tree)
 
 extern "C" cu::BootInfo* aarch64_early_main(void* device_tree)
 {
+    // The UEFI loader installs its own identity tables and passes a BootInfo
+    // record instead of a device tree.  Keep one kernel entry for both
+    // firmware paths; only the handoff payload differs.
+    if (device_tree != nullptr &&
+        *reinterpret_cast<const cu::u32*>(device_tree) ==
+            cu::BOOTINFO_MAGIC) {
+        asm volatile("msr vbar_el1, %0"
+                     ::"r"(reinterpret_cast<cu::uptr>(vector_table)));
+        asm volatile("isb");
+        cu::dtb::mark_external_handoff();
+        cu::serial::initialize();
+        return static_cast<cu::BootInfo*>(device_tree);
+    }
+
     enable_mmu();
     cu::serial::initialize();
     fill_boot_info(device_tree);

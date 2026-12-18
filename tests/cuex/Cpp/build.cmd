@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "HERE=%~dp0"
-for %%I in ("%HERE%..\..") do set "ROOT=%%~fI"
+for %%I in ("%HERE%..\..\..") do set "ROOT=%%~fI"
 
 if not defined CXX if exist "F:\LLVM\bin\clang++.exe" set "CXX=F:\LLVM\bin\clang++.exe"
 if not defined CXX set "CXX=clang++"
@@ -18,7 +18,7 @@ echo [tests\cuex] compiling main.cpp
 if errorlevel 1 exit /b 1
 
 echo [tests\cuex] linking main.cuex
-"%ROOT%\tools\linker\CuLinker.cmd" "%HERE%build\main.o" ^
+call "%ROOT%\tools\linker\CuLinker.cmd" "%HERE%build\main.o" ^
     -o "%HERE%build\main.cuex" --entry _start --image-base 0x10000000000 ^
     --keep-tree "%HERE%build\tree"
 if errorlevel 1 exit /b 1

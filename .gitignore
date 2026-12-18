@@ -5,6 +5,7 @@ __pycache__/
 /dist/
 /CuEx/
 /tests/cuex/Cpp/build/
+/tests/dynamic/build/
 
 /dist/BIOS/*.img
 /dist/BIOS/*.elf

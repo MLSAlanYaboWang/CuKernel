@@ -3,7 +3,10 @@
 
 #include "block.hpp"
 #include "console.hpp"
+#include "driver.hpp"
 #include "fs.hpp"
+#include "keyboard.hpp"
+#include "serial.hpp"
 #include "lib.hpp"
 #include "net.hpp"
 #include "process.hpp"
@@ -435,7 +438,156 @@ CuI32 module_device_info(CuU32 index, char* name, CuU32 name_capacity,
     return CU_OK;
 }
 
+CuU32 module_driver_count()
+{
+    static bool scanned = false;
+    if (!scanned) {
+        scanned = true;
+        (void)driver::scan();
+    }
+    return driver::count();
+}
 
+CuI32 module_driver_info(CuU32 index, char* name, CuU32 name_capacity,
+                         char* version, CuU32 version_capacity,
+                         char* description, CuU32 description_capacity,
+                         CuU32* arch, CuU64* payload_size, CuU32* flags)
+{
+    driver::Info info{};
+    if (!driver::info(index, info)) {
+        return CU_ERR_INVALID;
+    }
+    if (name != nullptr && name_capacity != 0) {
+        usize length = strlen(info.name);
+        if (length + 1 > name_capacity) {
+            length = name_capacity - 1;
+        }
+        memcpy(name, info.name, length);
+        name[length] = '\0';
+    }
+    if (version != nullptr && version_capacity != 0) {
+        usize length = strlen(info.version);
+        if (length + 1 > version_capacity) {
+            length = version_capacity - 1;
+        }
+        memcpy(version, info.version, length);
+        version[length] = '\0';
+    }
+    if (description != nullptr && description_capacity != 0) {
+        usize length = strlen(info.description);
+        if (length + 1 > description_capacity) {
+            length = description_capacity - 1;
+        }
+        memcpy(description, info.description, length);
+        description[length] = '\0';
+    }
+    if (arch != nullptr) {
+        *arch = info.arch;
+    }
+    if (payload_size != nullptr) {
+        *payload_size = info.payload_size;
+    }
+    if (flags != nullptr) {
+        *flags = info.flags;
+    }
+    return CU_OK;
+}
+
+CuI32 module_driver_load(const char* name)
+{
+    if (name == nullptr) {
+        return CU_ERR_INVALID;
+    }
+    return driver::load(name) ? CU_OK : CU_ERR_STATE;
+}
+
+CuI32 module_driver_unload(const char* name)
+{
+    if (name == nullptr) {
+        return CU_ERR_INVALID;
+    }
+    return driver::unload(name) ? CU_OK : CU_ERR_STATE;
+}
+
+CuI32 module_console_read_line(char* buffer, CuU32 capacity)
+{
+    if (buffer == nullptr || capacity < 2) {
+        return CU_ERR_INVALID;
+    }
+    CuU32 length = 0;
+    for (;;) {
+        char value = 0;
+        bool available = keyboard::poll(value);
+        if (!available) {
+            available = serial::poll(value);
+        }
+        if (!available) {
+            thread::yield();
+            continue;
+        }
+        if (value == '\r' || value == '\n') {
+            console::put('\n');
+            buffer[length] = '\0';
+            return static_cast<CuI32>(length);
+        }
+        if ((value == 8 || value == 127) && length != 0) {
+            --length;
+            console::write("\b \b");
+            continue;
+        }
+        if (value >= 32 && length + 1 < capacity) {
+            buffer[length++] = value;
+            console::put(value);
+        }
+    }
+}
+
+namespace {
+
+u32 volume_for_device(CuU32 device_index)
+{
+    u32 volume = 0;
+    for (CuU32 index = 0; index < device_index; ++index) {
+        block::Device* device = block::device(index);
+        if (device != nullptr && !device->boot) {
+            ++volume;
+        }
+    }
+    return volume;
+}
+
+} // namespace
+
+CuI32 module_fs_format(CuU32 device_index, CuU32 format)
+{
+    block::Device* device = block::device(device_index);
+    if (device == nullptr || !device->writable || device->boot) {
+        return CU_ERR_CAPABILITY;
+    }
+    const u32 volume = volume_for_device(device_index);
+    if (volume >= fs::MAX_VOLUMES) {
+        return CU_ERR_NOMEM;
+    }
+    fs::unmount(volume);
+    const bool ok = format == 2 ? fs::format_cufs(*device, volume)
+                                : fs::format(*device, volume);
+    return ok ? CU_OK : CU_ERR_IO;
+}
+
+CuI32 module_fs_mount(CuU32 device_index, CuU32 format)
+{
+    block::Device* device = block::device(device_index);
+    if (device == nullptr || !device->writable) {
+        return CU_ERR_INVALID;
+    }
+    const u32 volume = volume_for_device(device_index);
+    if (volume >= fs::MAX_VOLUMES) {
+        return CU_ERR_NOMEM;
+    }
+    const bool ok = format == 2 ? fs::mount_cufs(*device, volume)
+                                : fs::mount(*device, volume);
+    return ok ? CU_OK : CU_ERR_IO;
+}
 
 namespace {
 

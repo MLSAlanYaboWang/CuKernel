@@ -13,6 +13,7 @@ usize g_width = 0;
 usize g_height = 0;
 usize g_stride = 0;
 u32 g_format = FRAMEBUFFER_RGBX;
+const cufont::Font* g_font = nullptr;
 
 u32 pack_rgbx(u8 red, u8 green, u8 blue)
 {
@@ -172,6 +173,16 @@ void line(isize x0, isize y0, isize x1, isize y1, u32 value)
     }
 }
 
+void set_text_font(const cufont::Font* font)
+{
+    g_font = font;
+}
+
+const cufont::Font* text_font()
+{
+    return g_font;
+}
+
 void draw_text(isize x, isize y, const char* text, u32 value, usize scale)
 {
     if (text == nullptr || scale == 0) {
@@ -179,9 +190,34 @@ void draw_text(isize x, isize y, const char* text, u32 value, usize scale)
     }
     isize cursor_x = x;
     for (const char* scan = text; *scan != '\0'; ++scan) {
-        u8 character = static_cast<u8>(*scan);
+        u32 character = static_cast<u8>(*scan);
         if (character < 0x20 || character >= 0x7F) {
             character = '?';
+        }
+        if (g_font != nullptr) {
+            const u8* glyph_data = cufont::glyph(*g_font, character);
+            for (usize row = 0; row < g_font->cell_height; ++row) {
+                const u16 bits = cufont::row_bits(
+                    *g_font, glyph_data, static_cast<u32>(row));
+                for (usize column = 0; column < g_font->cell_width;
+                     ++column) {
+                    if ((bits & static_cast<u16>(1U << column)) == 0) {
+                        continue;
+                    }
+                    if (scale == 1) {
+                        pixel(cursor_x + static_cast<isize>(column),
+                              y + static_cast<isize>(row), value);
+                    } else {
+                        fill_rect(
+                            cursor_x + static_cast<isize>(column * scale),
+                            y + static_cast<isize>(row * scale), scale, scale,
+                            value);
+                    }
+                }
+            }
+            cursor_x += static_cast<isize>(
+                cufont::advance(*g_font, character) * scale);
+            continue;
         }
         const usize glyph =
             static_cast<usize>(character - 0x20);
@@ -211,7 +247,18 @@ usize text_width(const char* text, usize scale)
     if (text == nullptr || scale == 0) {
         return 0;
     }
-    return strlen(text) * console::font::GLYPH_WIDTH * scale;
+    if (g_font == nullptr) {
+        return strlen(text) * console::font::GLYPH_WIDTH * scale;
+    }
+    usize total = 0;
+    for (const char* scan = text; *scan != '\0'; ++scan) {
+        u32 character = static_cast<u8>(*scan);
+        if (character < 0x20 || character >= 0x7F) {
+            character = '?';
+        }
+        total += cufont::advance(*g_font, character) * scale;
+    }
+    return total;
 }
 
 } // namespace framebuffer

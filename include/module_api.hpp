@@ -66,5 +66,17 @@ CuU32 module_device_count();
 CuI32 module_device_info(CuU32 index, char* name, CuU32 name_capacity,
                          CuU32* kind, CuU64* size, CuU32* flags);
 
+CuU32 module_driver_count();
+CuI32 module_driver_info(CuU32 index, char* name, CuU32 name_capacity,
+                         char* version, CuU32 version_capacity,
+                         char* description, CuU32 description_capacity,
+                         CuU32* arch, CuU64* payload_size, CuU32* flags);
+CuI32 module_driver_load(const char* name);
+CuI32 module_driver_unload(const char* name);
+
+CuI32 module_console_read_line(char* buffer, CuU32 capacity);
+CuI32 module_fs_format(CuU32 device_index, CuU32 format);
+CuI32 module_fs_mount(CuU32 device_index, CuU32 format);
+
 } // namespace module_api
 } // namespace cu

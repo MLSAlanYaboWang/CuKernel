@@ -27,11 +27,11 @@ typedef CuU32 CuBool;
 #define CU_FALSE 0u
 
 #define CU_ABI_MAJOR 1u
-#define CU_ABI_MINOR 1u
+#define CU_ABI_MINOR 2u
 
 /* Module ABI.  This is deliberately separate from the user syscall ABI. */
 #define CU_MODULE_ABI_MAJOR 1u
-#define CU_MODULE_ABI_MINOR 1u
+#define CU_MODULE_ABI_MINOR 2u
 
 /*
  * AMD64 module window.  It lives in PML4[511]/PDPT[511], outside the 1 GiB

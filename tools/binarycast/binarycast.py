@@ -8,8 +8,9 @@ Usage::
         [--sys cu|posix|nt] [--image-base ADDR] [--entry SYMBOL_OR_OFFSET]
         [--inspect] [--verify]
 
-Conversion is static.  Imports are recorded in the output metadata but are
-never bound, no host runtime is embedded, and no host code is executed.
+Conversion is static.  PE imports are recorded and each IAT slot gets an
+ABS64 relocation so the kernel loader can bind it against a loaded CuDL; no
+host runtime is embedded and no host code is executed.
 """
 
 from __future__ import annotations

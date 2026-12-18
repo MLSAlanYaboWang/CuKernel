@@ -39,7 +39,7 @@ class ApiTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(hasattr(cuco, name))
                 self.assertIn(name, cuco.__all__)
-        self.assertEqual(cuco.__version__, "1.1.0")
+        self.assertEqual(cuco.__version__, "2026Y12M")
 
     def test_parse_accepts_path(self):
         with tempfile.TemporaryDirectory() as temporary:

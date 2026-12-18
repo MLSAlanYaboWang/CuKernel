@@ -560,6 +560,13 @@ bool initialize()
     g_api.test_run_all = module_api::module_test_run_all;
     g_api.module_load = api_module_load;
     g_api.module_unload = api_module_unload;
+    g_api.driver_count = module_api::module_driver_count;
+    g_api.driver_info = module_api::module_driver_info;
+    g_api.driver_load = module_api::module_driver_load;
+    g_api.driver_unload = module_api::module_driver_unload;
+    g_api.console_read_line = module_api::module_console_read_line;
+    g_api.fs_format = module_api::module_fs_format;
+    g_api.fs_mount = module_api::module_fs_mount;
     for (usize index = 0; index < sizeof(g_api.reserved) / sizeof(g_api.reserved[0]);
          ++index) {
         g_api.reserved[index] = nullptr;
@@ -585,43 +592,61 @@ bool load_file(const char* path)
     }
     File file(File::DiskFile, path);
     if (!file.open()) {
+        console::printf("[module] %s: cannot open file\n", path);
         return false;
     }
     const usize size = file.size();
     if (size == 0 || size > 8 * 1024 * 1024) {
+        console::printf("[module] %s: invalid image size (%llu bytes)\n", path,
+                        static_cast<unsigned long long>(size));
         file.close();
         return false;
     }
     u8* blob = static_cast<u8*>(heap::allocate(size));
     if (blob == nullptr) {
+        console::printf("[module] %s: out of memory\n", path);
         file.close();
         return false;
     }
     const isize read = file.read(blob, size);
     file.close();
     if (read != static_cast<isize>(size)) {
+        console::printf("[module] %s: short read\n", path);
         heap::deallocate(blob);
         return false;
     }
     cupack::ModuleView module;
     if (!cupack::parse(blob, size, module)) {
-        console::printf("[module] %s\n", cupack::last_error());
+        console::printf("[module] %s: %s\n", path, cupack::last_error());
         heap::deallocate(blob);
         return false;
     }
     for (u32 index = 0; index < g_module_count; ++index) {
         if (g_modules[index].started && g_modules[index].name != nullptr &&
             strcmp(g_modules[index].name, module.name) == 0) {
+            console::printf("[module] %s: '%s' is already loaded\n", path,
+                            module.name);
             heap::deallocate(blob);
             return false;
         }
         if (g_modules[index].started &&
             g_modules[index].base == module.header->image_base) {
+            console::printf("[module] %s: image base 0x%llx is already in use\n",
+                            path,
+                            static_cast<unsigned long long>(
+                                module.header->image_base));
             heap::deallocate(blob);
             return false;
         }
     }
-    if (g_module_count >= CU_MODULE_SLOT_COUNT || !map_module(module)) {
+    if (g_module_count >= CU_MODULE_SLOT_COUNT) {
+        console::printf("[module] %s: no free module slot\n", path);
+        heap::deallocate(blob);
+        return false;
+    }
+    if (!map_module(module)) {
+        console::printf("[module] %s: cannot map image "
+                        "(wrong architecture or conflicting address)\n", path);
         heap::deallocate(blob);
         return false;
     }
@@ -641,14 +666,27 @@ bool load_file(const char* path)
     EntryPoint entry_point = reinterpret_cast<EntryPoint>(
         static_cast<uptr>(module.header->entry_point));
     const CuModuleDescriptor* descriptor = entry_point(&g_api, &self);
-    if (descriptor == nullptr || !check_descriptor(*descriptor, module) ||
-        (descriptor->init != nullptr &&
-         descriptor->init(&g_api, &self) != CU_OK)) {
+    if (descriptor == nullptr) {
+        console::printf("[module] %s: entry returned no descriptor\n", path);
+        unmap_module(module);
+        heap::deallocate(blob);
+        return false;
+    }
+    if (!check_descriptor(*descriptor, module)) {
+        console::printf("[module] %s: descriptor rejected\n", path);
+        unmap_module(module);
+        heap::deallocate(blob);
+        return false;
+    }
+    if (descriptor->init != nullptr &&
+        descriptor->init(&g_api, &self) != CU_OK) {
+        console::printf("[module] %s: init failed\n", path);
         unmap_module(module);
         heap::deallocate(blob);
         return false;
     }
     if (descriptor->start != nullptr && descriptor->start() != CU_OK) {
+        console::printf("[module] %s: start failed\n", path);
         if (descriptor->stop != nullptr) {
             descriptor->stop();
         }

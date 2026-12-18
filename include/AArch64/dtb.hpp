@@ -15,6 +15,11 @@ bool parse(const void*, BootInfo&, MemoryMapEntry*, u32, u32&);
 // Whether the most recent parse() succeeded.
 bool parse_ok();
 
+// True when the kernel was entered through a BootInfo handoff (AArch64 UEFI)
+// rather than a device tree.
+void mark_external_handoff();
+bool external_handoff();
+
 // The blob pointer supplied to the most recent parse() call.
 uptr last_blob();
 

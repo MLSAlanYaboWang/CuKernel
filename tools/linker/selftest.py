@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ from pathlib import Path
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOL_DIR.parent.parent
 CULINKER = TOOL_DIR / "culinker.py"
-MXA_DIR = REPO_ROOT / "other" / "MXA"
+MXA_DIR = REPO_ROOT / "tools" / "mxa"
 
 HELLO_C = """\
 static volatile unsigned long counter;
@@ -32,6 +33,29 @@ void _start(void)
     counter = (unsigned long)message;
     for (;;) {
         counter++;
+    }
+}
+"""
+
+DYN_LIB_C = """\
+int lib_value(void)
+{
+    return 42;
+}
+int lib_add(int left, int right)
+{
+    return left + right;
+}
+"""
+
+DYN_APP_C = """\
+extern int lib_value(void);
+extern int lib_add(int left, int right);
+void _start(void)
+{
+    volatile int result = lib_value() + lib_add(2, 3);
+    (void)result;
+    for (;;) {
     }
 }
 """
@@ -149,14 +173,57 @@ def main() -> int:
             with MxaReader(path) as archive:
                 archive.verify()
 
-        kernel_objects = sorted((REPO_ROOT / "build" / "obj").glob("*.o"))
+        print("[selftest] linking dynamic CuDL and importing CuEx")
+        lib_c = work / "lib.c"
+        lib_o = work / "lib.o"
+        app_c = work / "app.c"
+        app_o = work / "app.o"
+        lib_c.write_text(DYN_LIB_C, encoding="utf-8")
+        app_c.write_text(DYN_APP_C, encoding="utf-8")
+        for source, output in ((lib_c, lib_o), (app_c, app_o)):
+            run([
+                str(clang), "--target=x86_64-unknown-none-elf",
+                "-ffreestanding", "-fno-pic", "-fno-pie",
+                "-fno-stack-protector", "-fno-builtin", "-O2", "-c",
+                str(source), "-o", str(output),
+            ])
+        cuex_lib = work / "libtest.cudl"
+        cuex_app = work / "app.cuex"
+        run([python, str(CULINKER), str(lib_o), "-o", str(cuex_lib),
+             "--dynamic", "--soname", "libtest.cudl", "--quiet"])
+        run([python, str(CULINKER), str(app_o), "-o", str(cuex_app),
+             "--pie", "--needed", "libtest.cudl", "--quiet"])
+
+        with MxaReader(cuex_lib) as archive:
+            archive.verify()
+            magic = archive.read_member("root/magic", verify=False)
+            assert magic[:8] == b"CUDL\x00\x00\x00\x00", magic[:8]
+        with MxaReader(cuex_app) as archive:
+            archive.verify()
+            manifest = archive.read_member("root/manifest", verify=False)
+            strings = archive.read_member("root/strings", verify=False)
+            values = struct.unpack_from("<IHH" + "I" * 17 + "4xQII",
+                                        manifest, 0)
+            dep_count, dep_table = values[16], values[17]
+            assert dep_count == 1, dep_count
+            name_offset = struct.unpack_from("<I", manifest,
+                                             dep_table)[0]
+            name = strings[name_offset:strings.index(b"\x00", name_offset)]
+            assert name == b"libtest.cudl", name
+            assert values[12] == 2, values[12]  # import_count
+            assert values[10] > 0, values[10]   # reloc_count
+
+        kernel_dir = REPO_ROOT / "build" / "obj-amd64"
+        if not kernel_dir.is_dir():
+            kernel_dir = REPO_ROOT / "build" / "obj"
+        kernel_objects = sorted(kernel_dir.glob("*.o")) if kernel_dir.is_dir() else []
         if kernel_objects:
-            print("[selftest] linking build/obj at the kernel base")
+            print(f"[selftest] linking {kernel_dir.name} at the kernel base")
             kernel_cuex = work / "CuKernel.cuex"
             run([
                 python,
                 str(CULINKER),
-                str(REPO_ROOT / "build" / "obj"),
+                str(kernel_dir),
                 "--entry",
                 "kernel_entry",
                 "--image-base",

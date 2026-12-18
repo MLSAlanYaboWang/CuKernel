@@ -292,6 +292,21 @@ bool initialize(const BootInfo& boot_info)
     asm volatile("dsb sy" ::: "memory");
     asm volatile("isb");
 
+    // The UEFI GOP framebuffer may live above the 4 GiB identity window (or
+    // inside it as normal RAM).  Map every page explicitly as device memory.
+    if (boot_info.framebuffer_address != 0 && boot_info.framebuffer_size != 0) {
+        const u64 count = (boot_info.framebuffer_size + PAGE_SIZE - 1) /
+                          PAGE_SIZE;
+        for (u64 page = 0; page < count; ++page) {
+            const u64 address = boot_info.framebuffer_address + page * PAGE_SIZE;
+            if (!map_page(address, address,
+                          DEFAULT_FLAGS | PAGE_CACHE_DISABLE |
+                              PAGE_NO_EXECUTE)) {
+                return false;
+            }
+        }
+    }
+
     return self_test();
 }
 

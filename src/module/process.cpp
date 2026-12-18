@@ -14,6 +14,8 @@ namespace process {
 
 namespace {
 
+constexpr u32 MAX_ARGV = 32;
+
 struct Process {
     bool used;
     u32 id;
@@ -23,6 +25,8 @@ struct Process {
     i32 exit_code;
     char name[MAX_NAME];
     char arguments[MAX_ARGUMENTS];
+    u32 argument_offsets[MAX_ARGV];
+    u32 argument_count;
     u8* image;
     usize image_size;
 };
@@ -65,9 +69,13 @@ void process_entry(void* raw)
         thread::exit();
     }
     g_current_pid = process->pid;
+    const char* argv[MAX_ARGV];
+    for (u32 index = 0; index < process->argument_count; ++index) {
+        argv[index] = process->arguments + process->argument_offsets[index];
+    }
     user::RunResult result{};
-    (void)user::run_image_ex(process->image, process->image_size,
-                             process->arguments, result);
+    (void)user::run_image_argv(process->image, process->image_size, argv,
+                               process->argument_count, result);
     process->exit_code = result.loaded
                              ? (result.faulted
                                     ? 128
@@ -157,22 +165,30 @@ bool spawn(const char* path, const char* const* arguments, u32 argument_count,
 
     usize position = 0;
     slot->arguments[0] = '\0';
-    for (u32 index = 0; index < argument_count && arguments != nullptr;
-         ++index) {
-        const char* argument = arguments[index];
+    slot->argument_count = 0;
+    // argv[0] is the program path, matching the native CuEx convention.
+    const char* program = basename(path);
+    const char* first_arguments[1] = {program};
+    for (u32 index = 0; index < argument_count + 1; ++index) {
+        const char* argument = index == 0 ? first_arguments[0]
+                                          : (arguments != nullptr
+                                                 ? arguments[index - 1]
+                                                 : nullptr);
         if (argument == nullptr) {
             continue;
         }
-        if (position != 0 && position + 1 < sizeof(slot->arguments)) {
-            slot->arguments[position++] = ' ';
+        if (slot->argument_count >= MAX_ARGV) {
+            break;
         }
+        slot->argument_offsets[slot->argument_count++] =
+            static_cast<u32>(position);
         usize argument_index = 0;
         while (argument[argument_index] != '\0' &&
                position + 1 < sizeof(slot->arguments)) {
             slot->arguments[position++] = argument[argument_index++];
         }
+        slot->arguments[position++] = '\0';
     }
-    slot->arguments[position] = '\0';
 
     const int thread_id = thread::spawn(slot->name, process_entry, slot,
                                         32768);

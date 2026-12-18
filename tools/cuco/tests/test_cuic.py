@@ -75,6 +75,25 @@ class CuicTests(unittest.TestCase):
         with self.assertRaisesRegex(cuco.CucoError, "unexpected CuIc member"):
             cuco.parse_cuic(build_mxa(members))
 
+    def test_raw_rgba_round_trip(self):
+        icons = make_icons()
+        raw = {}
+        for size in (32, 64, 128):
+            pixels = bytes((index * 7 + size) & 0xFF
+                           for index in range(size * size * 4))
+            raw[size] = cuco.pack_rgba(size, pixels)
+        blob = cuco.build_cuic(icons, raw)
+        parsed = cuco.parse_cuic(blob)
+        self.assertEqual(parsed[32], icons[32])
+        extracted = cuco.parse_cuic_rgba(blob)
+        self.assertEqual(sorted(extracted), [32, 64, 128])
+        self.assertEqual(extracted[32], raw[32])
+
+    def test_raw_rgba_wrong_length_rejected(self):
+        icons = make_icons()
+        with self.assertRaisesRegex(cuco.CucoError, "expected 32x32"):
+            cuco.build_cuic(icons, {32: cuco.pack_rgba(64, b"\x00" * (64 * 64 * 4))})
+
     def test_parse_rejects_wrong_embedded_dimensions(self):
         members = {
             "32x32.png": make_png(32),

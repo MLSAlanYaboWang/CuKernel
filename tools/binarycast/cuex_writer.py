@@ -223,6 +223,28 @@ def _pack_symbol_records(symbols: list[OutSymbol], strings) -> bytes:
     return bytes(output)
 
 
+def _pack_depend_records(dependencies: list[str], strings) -> bytes:
+    output = bytearray()
+    for soname in dependencies:
+        output += struct.pack("<IIII", strings.add(soname), 0, 2, 0)
+    return bytes(output)
+
+
+def _pack_reloc_records(relocs, strings) -> bytes:
+    output = bytearray()
+    for reloc in relocs:
+        output += struct.pack(
+            "<IIIIQQ",
+            reloc.rtype,
+            reloc.symbol,
+            reloc.segment,
+            0,
+            reloc.offset,
+            reloc.addend,
+        )
+    return bytes(output)
+
+
 def _pack_import_records(imports, strings) -> bytes:
     output = bytearray()
     for entry in imports:
@@ -475,17 +497,17 @@ def build_image(image: ConversionImage, created: str | None = None) -> bytes:
     else:
         segment_bytes = _pack_segment_records(image.segments, strings)
         symbol_bytes = _pack_symbol_records(image.symbols, strings)
+        reloc_bytes = _pack_reloc_records(image.relocs, strings)
         import_bytes = (_pack_import_records(image.imports, strings)
                         if image.imports else b"")
         export_bytes = (_pack_export_records(image.exports, strings)
                         if image.exports else b"")
         soname_bytes = b""
-        depend_bytes = b""
+        depend_bytes = _pack_depend_records(image.dependencies, strings)
         if kind == 2:
             require(image.soname,
                     "CuDL requires a soname (none was supplied)")
             soname_bytes = _pack_soname(image.soname, strings)
-            depend_bytes = _pack_empty_depend_table()
             members["import.tab"] = _pack_spec_import_table(
                 image.imports, strings)
             members["export.tab"] = _pack_spec_export_table(
@@ -493,7 +515,7 @@ def build_image(image: ConversionImage, created: str | None = None) -> bytes:
             members["symbol.tab"] = _pack_spec_symbol_table(
                 image.symbols, strings)
             members["soname.tab"] = soname_bytes
-            members["depend.tab"] = depend_bytes
+            members["depend.tab"] = _pack_empty_depend_table()
         for segment in image.segments:
             if segment.file_size:
                 members[segment.name] = segment.data
@@ -501,9 +523,10 @@ def build_image(image: ConversionImage, created: str | None = None) -> bytes:
             kind, strings, image.build_id,
             segment_bytes=segment_bytes, segment_count=len(image.segments),
             symbol_bytes=symbol_bytes, symbol_count=len(image.symbols),
+            reloc_bytes=reloc_bytes, reloc_count=len(image.relocs),
             import_bytes=import_bytes, import_count=len(image.imports),
             export_bytes=export_bytes, export_count=len(image.exports),
-            dep_bytes=depend_bytes, dep_count=0)
+            dep_bytes=depend_bytes, dep_count=len(image.dependencies))
         magic = pack_magic(kind, len(manifest), len(strings.data),
                            image.entry_segment, image.entry_offset,
                            image.arch, image.sys)
@@ -784,7 +807,7 @@ def _parse_manifest(blob: bytes, magic: dict, strings: bytes,
         result["exports"].append({"name": name, "symbol": symbol,
                                   "flags": exp_flags})
 
-    require(_table_slice(blob, dep_table, dep_count, 24, "dependency") is not None,
+    require(_table_slice(blob, dep_table, dep_count, 16, "dependency") is not None,
             "dependency table is out of bounds")
     require(_table_slice(blob, cap_table, cap_count, 16, "capability") is not None,
             "capability table is out of bounds")

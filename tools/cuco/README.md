@@ -88,7 +88,7 @@ run_script(text: str, env: dict, dispatch, path="<string>") -> int
 ```
 
 `env` is mutated by `set`, `unset`, and `cd`.  Missing built-ins are filled
-with `CWD`, `ARCH`, `SYS`, `USER`, and `OS_VERSION` (`1.1.0`).
+with `CWD`, `ARCH`, `SYS`, `USER`, and `OS_VERSION` (`2026Y12M`).
 `dispatch(command, argument, env)` is called for every non-intrinsic command
 and must return an integer status.
 
@@ -182,31 +182,49 @@ built from the installed directories.
 ### CuIc — `cuic.py`
 
 ```python
-build_cuic(pngs: dict[int, bytes]) -> bytes
+build_cuic(pngs, rgba=None) -> bytes
 parse_cuic(blob_or_path) -> dict[int, bytes]
+parse_cuic_rgba(blob_or_path) -> dict[int, bytes]
+pack_rgba(size, pixels) -> bytes
 ```
 
 All three icons (`32`, `64`, `128`) are required.  PNG validation checks the
 signature, every chunk CRC, IHDR dimensions, 8-bit depth, RGB/RGBA colour
-type, and non-interlaced/Adam7 mode.  `validate_png(blob, size, label)` is
-exported for reuse by CuPk.
+type, and non-interlaced/Adam7 mode.  An optional raw `CUIR` RGBA member per
+size is validated and returned by `parse_cuic_rgba`; the kernel desktop reads
+those members because it has no PNG decoder.
+
+### CuDv — `cudv.py`
+
+```python
+build_cudv(name, description, payloads, driver=None,
+           resources=None, meta=None) -> bytes
+parse_cudv(blob_or_path) -> dict
+```
+
+`payloads` maps `x86_64` and `aarch64` to non-empty driver images.  Layout:
+`description`, `driver.tab`, `<arch>/<name>.drv`, optional `resource/*` and
+`meta`.
 
 ### CuZipper — `zipper.py`
 
 ```python
 zip_path(src, dst)              # deterministic .zip (file or directory)
 unzip_path(src, dst)            # traversal/symlink-safe extraction
-pack_directory(dir, dst, format=None)  # zip, mxa, cucm, cupk, cuic
+pack_directory(dir, dst, format=None)  # zip, mxa, cucm, cupk, cuic, cudv
 unpack_archive(src, dir)        # auto-detects zip vs MXA by magic
 ```
 
 `pack_directory` understands the on-disk layouts of each format:
 
 * `.mxa` — every regular file in the tree
-* `.cucm` — `description`, `x86_64/<name>.bin`, `aarch64/<name>.bin`, `meta`
+* `.cucm` — `description`, `x86_64/<name>.bin`, `aarch64/<name>.bin`,
+  optional `resource/`, `meta`
 * `.cupk` — `belonging`, `arch`, `version`, `rely`, optional `description`,
   `prog/`, `auto/`, `icon/`, `meta`
-* `.cuic` — `32x32.png`, `64x64.png`, `128x128.png`
+* `.cuic` — `32x32.png`, `64x64.png`, `128x128.png`, optional raw `.rgba`
+* `.cudv` — `description`, `driver.tab`, `<arch>/<name>.drv`, optional
+  `resource/`, `meta`
 
 Auto-detection checks the ZIP and MXA magics first, then the file suffix.
 

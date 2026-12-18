@@ -1,4 +1,4 @@
-"""cuco — CuKernel Beta 1.1.0 host toolkit.
+"""cuco — CuKernel Cooper 2026Y12M host toolkit.
 
 Stable public API for CuCm, CuSh, CuPk, CuIc, CuZipper and CuPackage::
 
@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from .errors import CucoError
 from .cucm import build_cucm, parse_cucm
-from .cuic import build_cuic, parse_cuic, validate_png
+from .cudv import build_cudv, parse_cudv
+from .cuic import (build_cuic, pack_rgba, parse_cuic, parse_cuic_rgba,
+                   validate_png, validate_rgba)
 from .cupk import (
     build_cupk,
     install_package,
@@ -30,7 +32,7 @@ from .cupk import (
 from .cush import check_script, run_script
 from .zipper import pack_directory, unpack_archive, unzip_path, zip_path
 
-__version__ = "1.1.0"
+__version__ = "2026Y12M"
 
 __all__ = [
     "__version__",
@@ -52,7 +54,13 @@ __all__ = [
     # CuIc
     "build_cuic",
     "parse_cuic",
+    "parse_cuic_rgba",
+    "pack_rgba",
     "validate_png",
+    "validate_rgba",
+    # CuDv
+    "build_cudv",
+    "parse_cudv",
     # CuZipper
     "zip_path",
     "unzip_path",

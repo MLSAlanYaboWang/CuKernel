@@ -8,14 +8,15 @@ namespace cu {
 constexpr u32 BOOTINFO_MAGIC = 0x314B7543U;
 constexpr u32 BOOTINFO_VERSION = 2;
 
-// Linear framebuffer pixel formats. The AArch64 loader does not provide one.
+// Linear framebuffer pixel formats; the AArch64 UEFI GOP loader supplies one.
 constexpr u32 FRAMEBUFFER_RGBX = 0;
 constexpr u32 FRAMEBUFFER_BGRX = 1;
 constexpr u32 FRAMEBUFFER_BITMASK = 2;
 constexpr u32 FRAMEBUFFER_BLT_ONLY = 3;
 
-// Both structures are written by the early AArch64 boot code and are
-// immutable once kernel_main() starts.
+// Both structures are written by the early AArch64 boot code (device tree)
+// or by the UEFI loader (BootInfo handoff) and are immutable once
+// kernel_main() starts.
 struct MemoryMapEntry {
     u64 base;
     u64 length;

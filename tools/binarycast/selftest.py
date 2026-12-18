@@ -273,7 +273,8 @@ def build_ar_long_name(member_name: str, data: bytes,
 
 def build_pe64(machine: int = 0x8664, wx: bool = False,
                dll: bool = False, pe32: bool = False,
-               exports: bool = False, imports: bool = False) -> bytes:
+               exports: bool = False, imports: bool = False,
+               tls: bool = False) -> bytes:
     body = bytearray(0x400)
     body[0:2] = b"MZ"
     struct.pack_into("<I", body, 0x3C, 0x80)
@@ -334,6 +335,10 @@ def build_pe64(machine: int = 0x8664, wx: bool = False,
         body[0x2C0:0x2CD] = b"KERNEL32.dll\x00"
         struct.pack_into("<H", body, 0x2D0, 0)
         body[0x2D2:0x2DE] = b"ExitProcess\x00"
+    if tls and not pe32:
+        # Only the data-directory entry is needed: binaryCast rejects the
+        # image before it interprets the TLS directory contents.
+        struct.pack_into("<II", body, optional + 112 + 9 * 8, 0x1100, 0x28)
     return bytes(body)
 
 
@@ -612,7 +617,8 @@ class BinaryCastTests(unittest.TestCase):
         self.assertEqual(summary["sys"], 3)
         self.assertEqual(summary["imports"], 1)
         self.assertEqual(summary["exports"], 1)
-        self.assertEqual(summary["symbols"], 1)
+        self.assertEqual(summary["symbols"], 2)
+        self.assertEqual(summary["relocs"], 1)
 
         with MxaReader(output) as archive:
             names = {member.path for member in archive.members}
@@ -625,7 +631,7 @@ class BinaryCastTests(unittest.TestCase):
             soname_tab = archive.read_member("soname.tab", verify=False)
             self.assertEqual(struct.unpack_from("<I", export_tab, 8)[0], 1)
             self.assertEqual(struct.unpack_from("<I", import_tab, 8)[0], 1)
-            self.assertEqual(struct.unpack_from("<I", symbol_tab, 8)[0], 1)
+            self.assertEqual(struct.unpack_from("<I", symbol_tab, 8)[0], 2)
             strings = archive.read_member("root/strings", verify=False)
             name_offset = struct.unpack_from("<I", soname_tab, 4)[0]
             self.assertEqual(strings[name_offset:name_offset + 8],
@@ -633,6 +639,41 @@ class BinaryCastTests(unittest.TestCase):
             self.assertIn(b"Exported", strings)
             self.assertIn(b"ExitProcess", strings)
             self.assertIn(b"KERNEL32.dll", strings)
+
+            manifest = archive.read_member("root/manifest", verify=False)
+            values = struct.unpack_from("<IHH" + "I" * 17 + "4xQII",
+                                        manifest, 0)
+            self.assertEqual(values[10], 1)  # relocation count
+            self.assertEqual(values[16], 1)  # dependency count
+            dep_table = values[17]
+            dep_name, dep_min, dep_flags, dep_reserved = struct.unpack_from(
+                "<IIII", manifest, dep_table)
+            self.assertEqual(dep_flags, 2)  # REQUIRED
+            self.assertEqual(dep_min, 0)
+            self.assertEqual(dep_reserved, 0)
+            dep_text = strings[dep_name:strings.index(b"\x00", dep_name)]
+            self.assertEqual(dep_text, b"KERNEL32.dll")
+
+            # The IAT relocation references an undefined symbol whose name is
+            # the imported function.
+            reloc_table = values[11]
+            rtype, symbol, segment, reserved, offset, addend = \
+                struct.unpack_from("<IIIIQq", manifest, reloc_table)
+            self.assertEqual(rtype, 1)       # ABS64
+            self.assertEqual(segment, 0)     # .text section
+            self.assertEqual(reserved, 0)
+            symbol_table = values[9]
+            sym_name = struct.unpack_from(
+                "<I", manifest, symbol_table + symbol * 32)[0]
+            sym_text = strings[sym_name:strings.index(b"\x00", sym_name)]
+            self.assertEqual(sym_text, b"ExitProcess")
+
+    def test_pe_tls_rejected(self) -> None:
+        source = self.work / "tls.exe"
+        source.write_bytes(build_pe64(tls=True))
+        result, _stdout, stderr = self.run_cli([str(source)])
+        self.assertEqual(result, 1)
+        self.assertIn("TLS directory", stderr)
 
     def test_pe_rebase_without_relocations_rejected(self) -> None:
         source = self.work / "tiny.exe"

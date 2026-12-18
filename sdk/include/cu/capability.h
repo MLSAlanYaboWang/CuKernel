@@ -36,5 +36,6 @@ typedef CuU64 CuCapability;
 #define CU_CAP_TIME       (1ull << 22)
 #define CU_CAP_PHYS       (1ull << 23)
 #define CU_CAP_VMM        (1ull << 24)
+#define CU_CAP_DRIVER     (1ull << 25)
 
 #endif /* CU_CAPABILITY_H */

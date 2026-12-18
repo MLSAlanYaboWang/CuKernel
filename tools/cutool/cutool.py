@@ -46,6 +46,7 @@ CAPABILITIES = {
     "device": 1 << 3,
     "irq": 1 << 4,
     "mmio": 1 << 5,
+    "driver": 1 << 25,
     "dma": 1 << 6,
     "disk": 1 << 7,
     "fs": 1 << 8,

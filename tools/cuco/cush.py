@@ -37,9 +37,9 @@ SCRIPT_LIMIT = 64 * 1024
 #: Maximum ``call`` nesting depth.
 CALL_DEPTH_LIMIT = 8
 
-OS_VERSION = "1.1.0"
+OS_VERSION = "2026Y12M"
 _VARIABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_INTRINSICS = {"set", "unset", "echo", "call", "exit", "cd"}
+_INTRINSICS = {"Set", "Unset", "Echo", "Call", "Exit", "Cd"}
 
 
 class _Syntax(Exception):
@@ -226,8 +226,9 @@ def _run_tokens(
     lineno: int,
 ) -> int:
     command = _expand(tokens[0].value, env, lineno)
+    keyword = command.lower()
 
-    if command == "set":
+    if keyword == "set":
         if len(tokens) < 3:
             raise _Syntax(lineno, "set requires NAME and VALUE")
         name = tokens[1].value
@@ -236,7 +237,7 @@ def _run_tokens(
         env[name] = " ".join(_expand(token.value, env, lineno) for token in tokens[2:])
         return 0
 
-    if command == "unset":
+    if keyword == "unset":
         if len(tokens) != 2:
             raise _Syntax(lineno, "unset requires exactly one variable name")
         name = tokens[1].value
@@ -245,12 +246,12 @@ def _run_tokens(
         env.pop(name, None)
         return 0
 
-    if command == "echo":
+    if keyword == "echo":
         text = " ".join(_expand(token.value, env, lineno) for token in tokens[1:])
         print(text)
         return 0
 
-    if command == "call":
+    if keyword == "call":
         target = _call_target(tokens, env, path, lineno)
         if depth + 1 > CALL_DEPTH_LIMIT:
             _diagnose(path, lineno, f"call depth exceeds {CALL_DEPTH_LIMIT}")
@@ -282,7 +283,7 @@ def _run_tokens(
             else:
                 env["ARGS"] = saved_args
 
-    if command == "exit":
+    if keyword == "exit":
         if len(tokens) > 2:
             raise _Syntax(lineno, "exit accepts at most one code")
         code = (
@@ -292,7 +293,7 @@ def _run_tokens(
         )
         raise _ExitScript(code)
 
-    if command == "cd":
+    if keyword == "cd":
         if len(tokens) != 2:
             raise _Syntax(lineno, "cd requires exactly one directory")
         target = pathlib.Path(_expand(tokens[1].value, env, lineno))
@@ -330,10 +331,10 @@ def _handle_if(
 ) -> int | None:
     if len(tokens) < 2:
         raise _Syntax(lineno, "if requires a condition")
-    kind = tokens[1].value
+    kind = tokens[1].value.lower()
 
     if kind == "not":
-        if len(tokens) < 3 or tokens[2].value != "exist":
+        if len(tokens) < 3 or tokens[2].value.lower() != "exist":
             raise _Syntax(lineno, "expected 'if not exist PATH COMMAND'")
         if len(tokens) < 5:
             raise _Syntax(lineno, "if not exist requires PATH and a command")
@@ -360,7 +361,7 @@ def _handle_if(
         return None
     if not command_tokens:
         raise _Syntax(lineno, "if condition has no command")
-    if command_tokens[0].value == "if":
+    if command_tokens[0].value.lower() == "if":
         return _handle_if(command_tokens, env, dispatch, path, depth, lineno)
     return _run_tokens(command_tokens, env, dispatch, path, depth, lineno)
 
@@ -397,7 +398,7 @@ def _run(
         tokens = _tokenize(raw, path, lineno)
         if not tokens:
             continue
-        if tokens[0].value == "if":
+        if tokens[0].value.lower() == "if":
             result = _handle_if(tokens, env, dispatch, path, depth, lineno)
         else:
             result = _run_tokens(tokens, env, dispatch, path, depth, lineno)
@@ -445,13 +446,13 @@ def _check_tokens(
     errors: list[str],
     env: dict[str, str],
 ) -> None:
-    if tokens[0].value == "if":
+    if tokens[0].value.lower() == "if":
         if len(tokens) < 2:
             errors.append(f"{path}:{lineno}: if requires a condition")
             return
-        kind = tokens[1].value
+        kind = tokens[1].value.lower()
         if kind == "not":
-            if len(tokens) < 5 or tokens[2].value != "exist":
+            if len(tokens) < 5 or tokens[2].value.lower() != "exist":
                 errors.append(f"{path}:{lineno}: expected 'if not exist PATH COMMAND'")
                 return
             command = tokens[4:]
@@ -473,26 +474,27 @@ def _check_tokens(
         return
 
     command = tokens[0].value
+    keyword = command.lower()
     try:
-        if command == "set":
+        if keyword == "set":
             if len(tokens) < 3:
                 errors.append(f"{path}:{lineno}: set requires NAME and VALUE")
             elif not _VARIABLE_RE.fullmatch(tokens[1].value):
                 errors.append(f"{path}:{lineno}: invalid variable name {tokens[1].value!r}")
-        elif command == "unset":
+        elif keyword == "unset":
             if len(tokens) != 2:
                 errors.append(f"{path}:{lineno}: unset requires exactly one variable name")
             elif not _VARIABLE_RE.fullmatch(tokens[1].value):
                 errors.append(f"{path}:{lineno}: invalid variable name {tokens[1].value!r}")
-        elif command == "exit":
+        elif keyword == "exit":
             if len(tokens) > 2:
                 errors.append(f"{path}:{lineno}: exit accepts at most one code")
             elif len(tokens) == 2:
                 _normalise_exit_code(tokens[1].value, lineno)
-        elif command == "cd":
+        elif keyword == "cd":
             if len(tokens) != 2:
                 errors.append(f"{path}:{lineno}: cd requires exactly one directory")
-        elif command == "call":
+        elif keyword == "call":
             if len(tokens) < 2:
                 errors.append(f"{path}:{lineno}: call requires a script path")
         for token in tokens:

@@ -28,6 +28,8 @@ namespace {
 
 constexpr u64 USER_MIN_BASE = 0x0000010000000000ULL;  // 1 TiB
 constexpr u64 USER_STACK_TOP = 0x0000020000000000ULL; // 2 TiB
+constexpr u64 USER_LIB_BASE = USER_MIN_BASE + 0x100000000ULL;
+constexpr u64 USER_LIB_SLOT = 0x4000000ULL; // 64 MiB per CuDL
 constexpr usize USER_STACK_PAGES = 16;
 constexpr u32 MAX_USER_FRAMES = 1024;
 constexpr u32 MAX_USER_RANGES = 64;
@@ -35,6 +37,10 @@ constexpr usize MAX_IMAGE_BYTES = 8ULL * 1024 * 1024;
 constexpr usize USER_PATH_CAPACITY = 280;
 constexpr u32 MAX_USER_HANDLES = 16;
 constexpr usize MAX_CONSOLE_CHUNK = 1024;
+constexpr u32 MAX_USER_IMAGES = 8;
+constexpr u32 MAX_PENDING_LIBRARIES = 16;
+constexpr u32 MAX_DEPENDENCY_DEPTH = 8;
+constexpr usize LIBRARY_NAME = 64;
 
 constexpr u64 DESC_TABLE = 0x3;
 constexpr u64 DESC_PAGE = 0x3;
@@ -66,6 +72,7 @@ struct UserSpace {
     void add_range(u64 start, u64 end);
     bool contains(u64 address, u64 length) const;
     bool overlaps(u64 start, u64 end) const;
+    bool translate(u64 address, u64& physical) const;
     void release();
 };
 
@@ -214,6 +221,27 @@ bool UserSpace::overlaps(u64 start, u64 end) const
     return false;
 }
 
+bool UserSpace::translate(u64 address, u64& physical) const
+{
+    if (root_phys == 0) {
+        return false;
+    }
+    const u64* table = physical_pointer(root_phys);
+    for (u32 level = 0; level < 3; ++level) {
+        const u64 entry = table[level_index(address, level)];
+        if ((entry & DESC_TABLE) != DESC_TABLE || entry == 0) {
+            return false;
+        }
+        table = physical_pointer(entry & MASK_TABLE);
+    }
+    const u64 leaf = table[level_index(address, 3)];
+    if ((leaf & DESC_PAGE) != DESC_PAGE || leaf == 0) {
+        return false;
+    }
+    physical = (leaf & MASK_TABLE) + (address & (PAGE_SIZE - 1));
+    return true;
+}
+
 void UserSpace::release()
 {
     for (u32 index = 0; index < frame_count; ++index) {
@@ -224,24 +252,25 @@ void UserSpace::release()
     root_phys = 0;
 }
 
-bool load_segments(const cuformat::Image& image, UserSpace& space, u64& entry)
+bool load_segments(const cuformat::Image& image, UserSpace& space, u64 base,
+                   u64& entry)
 {
     for (u32 index = 0; index < image.segment_count; ++index) {
         const cuformat::Segment& segment = image.segments[index];
-        if (segment.vaddr < USER_MIN_BASE ||
-            (segment.vaddr % PAGE_SIZE) != 0) {
+        const u64 address = image.pie ? base + segment.vaddr : segment.vaddr;
+        if (address < USER_MIN_BASE || (address % PAGE_SIZE) != 0) {
             console::printf("run: segment %u is not page-aligned above the "
                             "user base\n",
                             static_cast<unsigned int>(index));
             return false;
         }
-        const u64 end = segment.vaddr + segment.mem_size;
-        if (end < segment.vaddr ||
+        const u64 end = address + segment.mem_size;
+        if (end < address ||
             end >= USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE) {
             console::write("run: segment overlaps the user stack\n");
             return false;
         }
-        if (space.overlaps(segment.vaddr, end)) {
+        if (space.overlaps(address, end)) {
             console::write("run: segments overlap\n");
             return false;
         }
@@ -256,14 +285,14 @@ bool load_segments(const cuformat::Image& image, UserSpace& space, u64& entry)
                 (segment.flags & cuformat::SEGMENT_WRITE) != 0;
             const bool executable =
                 (segment.flags & cuformat::SEGMENT_EXEC) != 0;
-            if (!space.map_page(segment.vaddr + page * PAGE_SIZE, physical,
+            if (!space.map_page(address + page * PAGE_SIZE, physical,
                                 writable, executable)) {
                 console::write("run: cannot map a user segment\n");
                 return false;
             }
             const u64 offset = page * PAGE_SIZE;
-            if (offset < segment.file_size) {
-                u64 remaining = segment.file_size - offset;
+            if (offset < segment.mem_size && segment.data != nullptr) {
+                u64 remaining = segment.mem_size - offset;
                 if (remaining > PAGE_SIZE) {
                     remaining = PAGE_SIZE;
                 }
@@ -272,9 +301,9 @@ bool load_segments(const cuformat::Image& image, UserSpace& space, u64& entry)
                        static_cast<usize>(remaining));
             }
         }
-        space.add_range(segment.vaddr, end);
+        space.add_range(address, end);
     }
-    entry = image.entry_address;
+    entry = image.pie ? base + image.entry_address : image.entry_address;
     return true;
 }
 
@@ -294,12 +323,116 @@ bool map_user_stack(UserSpace& space, u64& stack)
         }
     }
     space.add_range(base, USER_STACK_TOP);
-    stack = USER_STACK_TOP - 16;
+    stack = USER_STACK_TOP;
     return true;
 }
 
-cuformat::Image g_images[4];
+bool write_user(UserSpace& space, u64 address, const void* source,
+                usize length)
+{
+    const u8* bytes = static_cast<const u8*>(source);
+    while (length != 0) {
+        u64 physical = 0;
+        if (!space.translate(address, physical)) {
+            return false;
+        }
+        usize chunk = PAGE_SIZE - static_cast<usize>(address & (PAGE_SIZE - 1));
+        if (chunk > length) {
+            chunk = length;
+        }
+        memcpy(physical_pointer(physical), bytes, chunk);
+        address += chunk;
+        bytes += chunk;
+        length -= chunk;
+    }
+    return true;
+}
+
+bool write_user_word(UserSpace& space, u64 address, u64 value)
+{
+    return write_user(space, address, &value, sizeof(value));
+}
+
+// Builds the AArch64 initial process stack:
+//
+//     sp -> argc
+//           argv[0] .. argv[argc-1]
+//           NULL
+//           NULL            (empty envp)
+//           argument strings
+//
+// sp is 16-byte aligned, as the AAPCS64 process entry requires.
+bool build_initial_stack(UserSpace& space, u64& stack,
+                         const char* const* arguments, u32 argument_count)
+{
+    const u64 stack_base = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+    constexpr u32 MAX_STACK_ARGUMENTS = 32;
+    if (argument_count > MAX_STACK_ARGUMENTS) {
+        console::write("run: too many arguments\n");
+        return false;
+    }
+
+    u64 string_addresses[MAX_STACK_ARGUMENTS];
+    u64 strings_size = 0;
+    for (u32 index = 0; index < argument_count; ++index) {
+        const char* text = arguments[index] != nullptr ? arguments[index] : "";
+        strings_size += strlen(text) + 1;
+    }
+    const u64 pointer_count = static_cast<u64>(argument_count) + 3;
+    const u64 pointer_bytes = pointer_count * sizeof(u64);
+    if (strings_size + pointer_bytes + 16 >
+        USER_STACK_TOP - stack_base) {
+        console::write("run: arguments do not fit on the user stack\n");
+        return false;
+    }
+
+    u64 cursor = USER_STACK_TOP - strings_size;
+    for (u32 index = 0; index < argument_count; ++index) {
+        const char* text = arguments[index] != nullptr ? arguments[index] : "";
+        const usize length = strlen(text) + 1;
+        if (!write_user(space, cursor, text, length)) {
+            console::write("run: cannot write the argument strings\n");
+            return false;
+        }
+        string_addresses[index] = cursor;
+        cursor += length;
+    }
+
+    u64 pointer_area = (USER_STACK_TOP - strings_size - pointer_bytes) &
+                       ~static_cast<u64>(0xF);
+    if (pointer_area < stack_base) {
+        console::write("run: no room for the argument vector\n");
+        return false;
+    }
+
+    u64 position = pointer_area;
+    if (!write_user_word(space, position, argument_count)) {
+        return false;
+    }
+    position += sizeof(u64);
+    for (u32 index = 0; index < argument_count; ++index) {
+        if (!write_user_word(space, position, string_addresses[index])) {
+            return false;
+        }
+        position += sizeof(u64);
+    }
+    if (!write_user_word(space, position, 0) ||
+        !write_user_word(space, position + sizeof(u64), 0)) {
+        return false;
+    }
+
+    stack = pointer_area;
+    return true;
+}
+
+cuformat::Image g_images[MAX_USER_IMAGES];
+u64 g_image_bases[MAX_USER_IMAGES];
+char g_image_sonames[MAX_USER_IMAGES][LIBRARY_NAME];
+bool g_image_library[MAX_USER_IMAGES];
 u32 g_image_count = 0;
+u32 g_library_count = 0;
+char g_pending_sonames[MAX_PENDING_LIBRARIES][LIBRARY_NAME];
+u32 g_pending_count = 0;
 
 void release_images()
 {
@@ -307,18 +440,148 @@ void release_images()
         cuformat::release(g_images[index]);
     }
     g_image_count = 0;
+    g_library_count = 0;
+    g_pending_count = 0;
 }
 
-bool load_cuex(const u8* blob, usize size, UserSpace& space, u64& entry,
+void copy_text_name(char* output, usize capacity, const char* source)
+{
+    usize index = 0;
+    if (source != nullptr) {
+        while (source[index] != '\0' && index + 1 < capacity) {
+            output[index] = source[index];
+            ++index;
+        }
+    }
+    output[index] = '\0';
+}
+
+bool find_loaded_soname(const char* soname, u32& index)
+{
+    for (u32 position = 0; position < g_image_count; ++position) {
+        if (g_image_library[position] &&
+            strcmp(g_image_sonames[position], soname) == 0) {
+            index = position;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pending_soname(const char* soname)
+{
+    for (u32 index = 0; index < g_pending_count; ++index) {
+        if (strcmp(g_pending_sonames[index], soname) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool push_pending_soname(const char* soname)
+{
+    if (g_pending_count >= MAX_PENDING_LIBRARIES) {
+        return false;
+    }
+    copy_text_name(g_pending_sonames[g_pending_count], LIBRARY_NAME, soname);
+    ++g_pending_count;
+    return true;
+}
+
+void pop_pending_soname()
+{
+    if (g_pending_count != 0) {
+        --g_pending_count;
+    }
+}
+
+u64 next_library_base()
+{
+    return USER_LIB_BASE + static_cast<u64>(g_image_count) * USER_LIB_SLOT;
+}
+
+bool resolve_import_symbol(const char* name, u64& address, void*)
+{
+    address = 0;
+    if (name == nullptr) {
+        return false;
+    }
+    for (u32 index = 0; index < g_image_count; ++index) {
+        const cuformat::Image& image = g_images[index];
+        const u64 base = g_image_bases[index];
+        for (u32 export_index = 0; export_index < image.export_count;
+             ++export_index) {
+            const cuformat::Export& entry = image.exports[export_index];
+            if (strcmp(entry.name, name) == 0 &&
+                cuformat::symbol_address(image, entry.symbol, base, address)) {
+                return true;
+            }
+        }
+        for (u32 symbol_index = 0; symbol_index < image.symbol_count;
+             ++symbol_index) {
+            const cuformat::Symbol& symbol = image.symbols[symbol_index];
+            if ((symbol.flags & 0x1U) != 0 &&
+                strcmp(symbol.name, name) == 0 &&
+                cuformat::symbol_address(image, symbol_index, base,
+                                         address)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool write_user_relocation(u64 address, const void* data, usize size,
+                           void* context)
+{
+    auto* space = static_cast<UserSpace*>(context);
+    return space != nullptr && write_user(*space, address, data, size);
+}
+
+bool verify_imports(const cuformat::Image& image)
+{
+    for (u32 index = 0; index < image.import_count; ++index) {
+        const cuformat::Import& import = image.imports[index];
+        u64 address = 0;
+        if (!resolve_import_symbol(import.name, address, nullptr) &&
+            !import.weak) {
+            console::printf("run: unresolved import %s\n", import.name);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool apply_all_relocations()
+{
+    for (u32 index = 0; index < g_image_count; ++index) {
+        if (!verify_imports(g_images[index])) {
+            return false;
+        }
+        if (!cuformat::apply_relocations(
+                g_images[index], g_image_bases[index],
+                resolve_import_symbol, nullptr, write_user_relocation,
+                &g_space)) {
+            console::printf("run: relocation failed in image %u\n",
+                            static_cast<unsigned int>(index));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool load_cuex(const u8* blob, usize size, UserSpace& space, u64 base_hint,
+               bool library, const char* soname, u64& entry,
                bool plang_entry)
 {
-    if (g_image_count >= 4) {
+    if (g_image_count >= MAX_USER_IMAGES) {
         return false;
     }
     cuformat::Image& image = g_images[g_image_count];
     const char* error = nullptr;
     if (!cuformat::load(blob, size, image, &error)) {
-        console::printf("run: %s\n", error != nullptr ? error : "bad CuEx");
+        console::printf("run: %s\n",
+                        error != nullptr ? error : cuformat::last_error());
         return false;
     }
     if (image.arch != 0 && image.arch != 2) {
@@ -327,8 +590,22 @@ bool load_cuex(const u8* blob, usize size, UserSpace& space, u64& entry,
         cuformat::release(image);
         return false;
     }
+    if (library && image.kind != cuformat::KIND_CUDL) {
+        console::write("run: library member is not a CuDL\n");
+        cuformat::release(image);
+        return false;
+    }
+    if (!library && image.kind != cuformat::KIND_CUEX) {
+        console::write("run: entry member is not a CuEx\n");
+        cuformat::release(image);
+        return false;
+    }
+    u64 base = image.pie ? base_hint : 0;
+    if (image.pie && base == 0) {
+        base = next_library_base();
+    }
     u64 image_entry = 0;
-    if (!load_segments(image, space, image_entry)) {
+    if (!load_segments(image, space, base, image_entry)) {
         cuformat::release(image);
         return false;
     }
@@ -340,10 +617,123 @@ bool load_cuex(const u8* blob, usize size, UserSpace& space, u64& entry,
             cuformat::release(image);
             return false;
         }
-        image_entry = main_address;
+        image_entry = base + main_address;
     }
+    g_image_bases[g_image_count] = base;
+    g_image_library[g_image_count] = library;
+    copy_text_name(g_image_sonames[g_image_count], LIBRARY_NAME,
+                   soname != nullptr ? soname : "");
     ++g_image_count;
+    if (library) {
+        ++g_library_count;
+    }
     entry = image_entry;
+    return true;
+}
+
+bool load_dependency(const char* soname, u32 depth);
+
+bool load_dependencies(const cuformat::Image& image, u32 depth)
+{
+    for (u32 index = 0; index < image.dependency_count; ++index) {
+        const cuformat::Dependency& dependency = image.dependencies[index];
+        if (!load_dependency(dependency.soname, depth + 1) &&
+            !dependency.weak) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool load_dependency(const char* soname, u32 depth)
+{
+    if (soname == nullptr || soname[0] == '\0') {
+        return false;
+    }
+    u32 loaded = 0;
+    if (find_loaded_soname(soname, loaded)) {
+        return true;
+    }
+    if (depth > MAX_DEPENDENCY_DEPTH) {
+        console::printf("run: dependency %s is too deep\n", soname);
+        return false;
+    }
+    if (pending_soname(soname)) {
+        console::printf("run: dependency cycle at %s\n", soname);
+        return false;
+    }
+    if (!push_pending_soname(soname)) {
+        return false;
+    }
+
+    char path[280];
+    char found_path[280];
+    found_path[0] = '\0';
+    const char* directories[4] = {"/disk1/lib/", "/system/lib/",
+                                  "/disk1/", "/system/"};
+    for (u32 index = 0; index < 4 && found_path[0] == '\0'; ++index) {
+        usize position = 0;
+        const char* prefix = directories[index];
+        while (*prefix != '\0' && position + 1 < sizeof(path)) {
+            path[position++] = *prefix++;
+        }
+        usize name_index = 0;
+        while (soname[name_index] != '\0' &&
+               position + 1 < sizeof(path)) {
+            path[position++] = soname[name_index++];
+        }
+        path[position] = '\0';
+        if (soname[name_index] != '\0') {
+            continue;
+        }
+        File candidate(File::DiskFile, path);
+        if (candidate.open()) {
+            candidate.close();
+            copy_text_name(found_path, sizeof(found_path), path);
+        }
+    }
+    if (found_path[0] == '\0') {
+        console::printf("run: cannot find library %s\n", soname);
+        pop_pending_soname();
+        return false;
+    }
+    File file(File::DiskFile, found_path);
+    if (!file.open()) {
+        pop_pending_soname();
+        return false;
+    }
+    const usize size = file.size();
+    if (size == 0 || size > MAX_IMAGE_BYTES) {
+        file.close();
+        pop_pending_soname();
+        return false;
+    }
+    u8* blob = static_cast<u8*>(heap::allocate(size));
+    if (blob == nullptr) {
+        file.close();
+        pop_pending_soname();
+        return false;
+    }
+    const isize read = file.read(blob, size);
+    file.close();
+    if (read != static_cast<isize>(size)) {
+        heap::deallocate(blob);
+        pop_pending_soname();
+        return false;
+    }
+    u64 ignored_entry = 0;
+    const bool ok = load_cuex(blob, size, g_space, next_library_base(), true,
+                              soname, ignored_entry, false);
+    heap::deallocate(blob);
+    if (!ok) {
+        pop_pending_soname();
+        return false;
+    }
+    if (!load_dependencies(g_images[g_image_count - 1], depth)) {
+        pop_pending_soname();
+        return false;
+    }
+    pop_pending_soname();
     return true;
 }
 
@@ -366,8 +756,13 @@ bool load_po(const u8* blob, usize size, UserSpace& space, u64& entry)
     }
     const bool plang = package.header != nullptr &&
                        (package.header->flags & poformat::FLAG_PLANG) != 0;
-    return load_cuex(member.data, static_cast<usize>(member.size), space,
-                     entry, plang);
+    const u64 base = member.image_base != 0 ? member.image_base
+                                            : USER_MIN_BASE;
+    if (!load_cuex(member.data, static_cast<usize>(member.size), space, base,
+                   false, nullptr, entry, plang)) {
+        return false;
+    }
+    return load_dependencies(g_images[g_image_count - 1], 0);
 }
 
 void reset_user_state()
@@ -861,8 +1256,9 @@ void syscall(ExceptionFrame* frame)
     cpu_halt_forever();
 }
 
-bool run_image_ex(const u8* blob, usize size, const char* arguments,
-                  RunResult& result)
+bool run_image_impl(const u8* blob, usize size,
+                    const char* const* arguments, u32 argument_count,
+                    RunResult& result)
 {
     result.loaded = false;
     result.faulted = false;
@@ -887,14 +1283,18 @@ bool run_image_ex(const u8* blob, usize size, const char* arguments,
 
     g_faulted = false;
     reset_user_state();
-    if (arguments != nullptr) {
-        usize length = strlen(arguments);
-        if (length >= sizeof(g_user_arguments)) {
-            length = sizeof(g_user_arguments) - 1;
+    usize flattened = 0;
+    for (u32 index = 0; index < argument_count; ++index) {
+        const char* text = arguments[index] != nullptr ? arguments[index] : "";
+        if (index != 0 && flattened + 1 < sizeof(g_user_arguments)) {
+            g_user_arguments[flattened++] = ' ';
         }
-        memcpy(g_user_arguments, arguments, length);
-        g_user_arguments[length] = '\0';
+        while (*text != '\0' && flattened + 1 < sizeof(g_user_arguments)) {
+            g_user_arguments[flattened++] = *text++;
+        }
     }
+    g_user_arguments[flattened] = '\0';
+
     release_images();
     if (!g_space.create()) {
         console::write("run: cannot create the user address space\n");
@@ -902,10 +1302,25 @@ bool run_image_ex(const u8* blob, usize size, const char* arguments,
         return false;
     }
     u64 entry = 0;
+    bool loaded = is_poex
+                      ? load_po(blob, size, g_space, entry)
+                      : load_cuex(blob, size, g_space, USER_MIN_BASE, false,
+                                  nullptr, entry, false);
+    if (loaded && !is_poex) {
+        loaded = load_dependencies(g_images[g_image_count - 1], 0);
+    }
+    if (loaded) {
+        loaded = apply_all_relocations();
+    }
+    if (!loaded) {
+        g_space.release();
+        release_images();
+        g_user_busy = false;
+        return false;
+    }
     u64 stack = 0;
-    const bool loaded = is_poex ? load_po(blob, size, g_space, entry)
-                                : load_cuex(blob, size, g_space, entry, false);
-    if (!loaded || !map_user_stack(g_space, stack)) {
+    if (!map_user_stack(g_space, stack) ||
+        !build_initial_stack(g_space, stack, arguments, argument_count)) {
         g_space.release();
         release_images();
         g_user_busy = false;
@@ -933,10 +1348,52 @@ bool run_image_ex(const u8* blob, usize size, const char* arguments,
     return true;
 }
 
+bool run_image_argv(const u8* blob, usize size,
+                    const char* const* arguments, u32 argument_count,
+                    RunResult& result)
+{
+    return run_image_impl(blob, size, arguments, argument_count, result);
+}
+
+bool run_image_ex(const u8* blob, usize size, const char* arguments,
+                  RunResult& result)
+{
+    char storage[1024];
+    const char* argv[32];
+    u32 argc = 0;
+    usize length = 0;
+    if (arguments != nullptr) {
+        while (arguments[length] != '\0' && length + 1 < sizeof(storage)) {
+            storage[length] = arguments[length];
+            ++length;
+        }
+    }
+    storage[length] = '\0';
+
+    usize index = 0;
+    while (storage[index] != '\0' && argc < 32) {
+        while (storage[index] == ' ') {
+            ++index;
+        }
+        if (storage[index] == '\0') {
+            break;
+        }
+        argv[argc++] = &storage[index];
+        while (storage[index] != '\0' && storage[index] != ' ') {
+            ++index;
+        }
+        if (storage[index] == ' ') {
+            storage[index++] = '\0';
+        }
+    }
+    return run_image_impl(blob, size, argv, argc, result);
+}
+
 bool run_image(const u8* blob, usize size)
 {
     RunResult result{};
-    return run_image_ex(blob, size, "", result) && !result.faulted;
+    return run_image_impl(blob, size, nullptr, 0, result) &&
+           !result.faulted;
 }
 
 bool available()
@@ -944,7 +1401,8 @@ bool available()
     return true;
 }
 
-bool run(const char* path)
+bool run(const char* path, const char* const* arguments,
+         u32 argument_count)
 {
     if (path == nullptr) {
         return false;
@@ -970,7 +1428,15 @@ bool run(const char* path)
         heap::deallocate(blob);
         return false;
     }
-    const bool ok = run_image(blob, size);
+    const char* fallback[1] = {path};
+    if (arguments == nullptr || argument_count == 0) {
+        arguments = fallback;
+        argument_count = 1;
+    }
+    RunResult result{};
+    const bool ok = run_image_impl(blob, size, arguments, argument_count,
+                                   result) &&
+                    !result.faulted;
     heap::deallocate(blob);
     return ok;
 }

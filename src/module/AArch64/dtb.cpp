@@ -15,6 +15,7 @@ constexpr u32 FDT_END = 9;
 constexpr u32 MAX_DEPTH = 16;
 
 bool g_parse_ok = false;
+bool g_external_handoff = false;
 uptr g_last_blob = 0;
 
 u32 read_be32(const u8* data)
@@ -196,6 +197,16 @@ bool parse(const void* blob, BootInfo& info, MemoryMapEntry* entries,
 bool parse_ok()
 {
     return g_parse_ok;
+}
+
+void mark_external_handoff()
+{
+    g_external_handoff = true;
+}
+
+bool external_handoff()
+{
+    return g_external_handoff;
 }
 
 uptr last_blob()

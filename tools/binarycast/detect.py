@@ -195,6 +195,18 @@ def _detect_mxa(path: Path, size: int) -> Detection:
                 return Detection(path, "mxa-cuic", "mxa", "cuic",
                                  ARCH_ANY, SYS_ANY, None, size,
                                  "icon archive", {"members": len(paths)})
+            if "font.bin" in paths:
+                return Detection(path, "mxa-cufo", "mxa", "cufo",
+                                 ARCH_ANY, SYS_ANY, None, size,
+                                 "bitmap font", {"members": len(paths)})
+            if "driver.tab" in paths and any(
+                    name.startswith("x86_64/") and name.endswith(".drv")
+                    for name in paths) and any(
+                    name.startswith("aarch64/") and name.endswith(".drv")
+                    for name in paths):
+                return Detection(path, "mxa-cudv", "mxa", "cudv",
+                                 ARCH_ANY, SYS_ANY, None, size,
+                                 "driver package", {"members": len(paths)})
             return Detection(path, "mxa", "mxa", None, ARCH_ANY, SYS_ANY,
                              None, size, "MXA container",
                              {"members": len(paths)})
@@ -540,6 +552,11 @@ def _inspect_mxa_package(path: Path, kind: str) -> dict:
             elif kind == "cuic":
                 summary["payload_members"] = [
                     name for name in paths if name.endswith(".png")]
+            elif kind == "cufo":
+                summary["payload_members"] = ["font.bin"]
+            elif kind == "cudv":
+                summary["payload_members"] = [
+                    name for name in paths if name.endswith(".drv")]
             return summary
     except MxaError as exc:
         raise BinaryCastError(f"{path}: cannot read MXA container: {exc}")
@@ -589,6 +606,24 @@ def _verify_mxa_package(path: Path, kind: str) -> dict:
                     payload = archive.read_member(name, verify=False)
                     require(payload[:8] == b"\x89PNG\r\n\x1a\n",
                             f"CuIc member {name!r} is not a PNG")
+            elif kind == "cufo":
+                require(path_set == {"font.bin"} or path_set == {"font.bin", "meta"},
+                        "CuFont extra members are not allowed")
+                font = archive.read_member("font.bin", verify=False)
+                require(len(font) >= 64 and font[:4] == b"CUF1",
+                        "CuFont font.bin has a bad CUF1 header")
+            elif kind == "cudv":
+                for name in ("description", "driver.tab"):
+                    require(name in path_set, f"CuDv is missing {name}")
+                    archive.read_member(name, verify=False)
+                for arch in ("x86_64", "aarch64"):
+                    members = [name for name in paths
+                               if name.startswith(arch + "/") and
+                               name.endswith(".drv")]
+                    require(len(members) == 1,
+                            f"CuDv needs one {arch} .drv payload")
+                    require(archive.read_member(members[0], verify=False),
+                            f"CuDv {arch} payload is empty")
             return {
                 "format": "mxa-" + kind,
                 "kind": kind,

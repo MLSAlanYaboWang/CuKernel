@@ -126,7 +126,21 @@ typedef struct CuKernelApi {
     CuI32 (*module_load)(const char* path);
     CuI32 (*module_unload)(const char* name);
 
-    void* reserved[4];
+    /* Beta 1.2 CuDriver extensions. */
+    CuU32 (*driver_count)(void);
+    CuI32 (*driver_info)(CuU32 index, char* name, CuU32 name_capacity,
+                         char* version, CuU32 version_capacity,
+                         char* description, CuU32 description_capacity,
+                         CuU32* arch, CuU64* payload_size, CuU32* flags);
+    CuI32 (*driver_load)(const char* name);
+    CuI32 (*driver_unload)(const char* name);
+
+    /* Beta 1.2 CuInstaller extensions. */
+    CuI32 (*console_read_line)(char* buffer, CuU32 capacity);
+    CuI32 (*fs_format)(CuU32 device_index, CuU32 format);
+    CuI32 (*fs_mount)(CuU32 device_index, CuU32 format);
+
+    void* reserved[1];
 } CuKernelApi;
 
 #endif /* CU_KERNEL_H */

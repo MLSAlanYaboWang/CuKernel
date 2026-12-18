@@ -62,7 +62,7 @@ class CushTests(unittest.TestCase):
 
         status, _, _, _ = self._run("probe\n", dispatch=dispatch)
         self.assertEqual(status, 0)
-        self.assertEqual(seen["OS_VERSION"], "1.1.0")
+        self.assertEqual(seen["OS_VERSION"], "2026Y12M")
         self.assertIn(seen["ARCH"], ("x86_64", "aarch64"))
         self.assertIn(seen["SYS"], ("cu", "posix", "nt"))
         self.assertIn("CWD", seen)

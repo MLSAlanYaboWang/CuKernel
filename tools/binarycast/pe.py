@@ -4,9 +4,10 @@ Only PE32+ images for x86-64 (machine 0x8664) and ARM64 (0xAA64) are
 converted.  PE32 (32-bit) images, managed .NET images, TLS, forwarded
 exports, and non-``DIR64`` base relocations are rejected.
 
-Imports are *recorded* in the output metadata; they are never bound.  The
-IAT bytes are copied unchanged, so a converted image is only useful once a
-loader implements the recorded imports.
+Imports are recorded in the output metadata and every IAT slot is described
+by an ABS64 relocation against an undefined symbol, so the Beta 1.2 loader
+binds converted PE images against loaded CuDL exports.  The IAT bytes are
+still copied unchanged on disk.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from .common import (
     ConvertOptions,
     OutExport,
     OutImport,
+    OutReloc,
     OutSegment,
     OutSymbol,
     CU_USER_MAX_END,
@@ -75,6 +77,9 @@ IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14
 
 IMAGE_REL_BASED_ABSOLUTE = 0
 IMAGE_REL_BASED_DIR64 = 10
+
+# CuReloc type used to bind an IAT slot to an undefined import symbol.
+REL_ABS64 = 1
 
 RELO_NAMES = {
     0: "ABSOLUTE",
@@ -266,9 +271,9 @@ class PeFile:
         except UnicodeDecodeError:
             return self.raw[offset:end].decode("latin-1")
 
-    def _read_thunks(self, rva: int) -> list[tuple[str, bool]]:
-        """Return ``[(name-or-ordinal, is_ordinal)]`` for an import thunk."""
-        result: list[tuple[str, bool]] = []
+    def _read_thunks(self, rva: int) -> list[tuple[str, bool, int]]:
+        """Return ``[(name-or-ordinal, is_ordinal, slot_rva)]``."""
+        result: list[tuple[str, bool, int]] = []
         offset = self.rva_to_offset(rva)
         if offset is None:
             return result
@@ -278,12 +283,13 @@ class PeFile:
             value = struct.unpack_from("<Q", self.raw, offset + index * 8)[0]
             if value == 0:
                 break
+            slot_rva = rva + index * 8
             if value & 0x8000000000000000:
-                result.append((f"#{value & 0xFFFF}", True))
+                result.append((f"#{value & 0xFFFF}", True, slot_rva))
             else:
                 hint_name_rva = value & 0x7FFFFFFF
                 string = self._read_string_rva(hint_name_rva + 2)
-                result.append((string, False))
+                result.append((string, False, slot_rva))
         return result
 
     # -- directories ----------------------------------------------------
@@ -341,8 +347,8 @@ class PeFile:
         return result
 
     def imports(self, directory_index: int = IMAGE_DIRECTORY_ENTRY_IMPORT
-                ) -> list[tuple[str, str, bool]]:
-        """Return ``(dll, symbol, is_ordinal)`` triples."""
+                ) -> list[tuple[str, str, bool, int]]:
+        """Return ``(dll, symbol, is_ordinal, slot_rva)`` tuples."""
         rva, size = self._directory(directory_index)
         if rva == 0:
             return []
@@ -352,7 +358,7 @@ class PeFile:
         if offset is None:
             raise BinaryCastError(
                 f"{self.path.name}: import directory is out of bounds")
-        result: list[tuple[str, str, bool]] = []
+        result: list[tuple[str, str, bool, int]] = []
         for index in range(65536):
             if offset + 20 * (index + 1) > len(self.raw):
                 break
@@ -365,16 +371,17 @@ class PeFile:
                 continue
             dll = self._read_string_rva(name_rva)
             thunk_rva = original_first_thunk or first_thunk
-            for symbol, is_ordinal in self._read_thunks(thunk_rva):
-                result.append((dll, symbol, is_ordinal))
+            for symbol, is_ordinal, slot_rva in self._read_thunks(thunk_rva):
+                result.append((dll, symbol, is_ordinal, slot_rva))
         return result
 
-    def _delay_imports(self, rva: int, size: int) -> list[tuple[str, str, bool]]:
+    def _delay_imports(self, rva: int, size: int
+                       ) -> list[tuple[str, str, bool, int]]:
         offset = self.rva_to_offset(rva)
         if offset is None:
             raise BinaryCastError(
                 f"{self.path.name}: delay-import directory is out of bounds")
-        result: list[tuple[str, str, bool]] = []
+        result: list[tuple[str, str, bool, int]] = []
         for index in range(65536):
             if offset + 32 * (index + 1) > len(self.raw):
                 break
@@ -387,8 +394,10 @@ class PeFile:
             name_rva = name_ptr if rva_based else name_ptr - self.image_base
             dll = self._read_string_rva(name_rva)
             thunk_rva = int_ptr if rva_based else int_ptr - self.image_base
-            for symbol, is_ordinal in self._read_thunks(thunk_rva):
-                result.append((dll, symbol, is_ordinal))
+            for symbol, is_ordinal, slot_rva in self._read_thunks(thunk_rva):
+                if not rva_based:
+                    slot_rva += self.image_base
+                result.append((dll, symbol, is_ordinal, slot_rva))
         return result
 
     def base_relocations(self) -> list[tuple[int, int, int]]:
@@ -444,7 +453,8 @@ class PeFile:
             "exports": len(exports),
             "relocations": sum(1 for _page, kind, _off in relocs
                                if kind != IMAGE_REL_BASED_ABSOLUTE),
-            "import_libraries": sorted({dll for dll, _s, _o in imports + delay}),
+            "import_libraries": sorted({dll for dll, _s, _o, _a
+                                        in imports + delay}),
         }
 
 
@@ -739,26 +749,55 @@ def convert(path: Path, options: ConvertOptions) -> ConversionImage:
 
     imports = pe.imports()
     delay_imports = pe.imports(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
-    for dll, symbol, _ordinal in imports:
+
+    def bind_import(dll: str, symbol: str, ordinal: bool, slot_rva: int) -> None:
         image.imports.append(OutImport(symbol, dll))
-    for dll, symbol, _ordinal in delay_imports:
-        image.imports.append(OutImport(symbol, dll))
-    # Imports are recorded but never bound.
+        index = symbol_index.get(symbol)
+        if index is None:
+            index = len(symbols)
+            symbols.append(OutSymbol(symbol, SYM_GLOBAL, 0xFFFFFFFF, 0, 0))
+            symbol_index[symbol] = index
+        target = output_base + slot_rva
+        found = find_segment_for_address(segments, target, 8)
+        if found is None:
+            image.add_warning(
+                f"import {symbol!r} IAT slot 0x{target:x} is outside every "
+                "mapped segment; the import is recorded but cannot be bound")
+            return
+        segment_index, offset = found
+        image.relocs.append(OutReloc(
+            rtype=REL_ABS64, segment=segment_index, offset=offset,
+            addend=0, symbol=index))
+
+    for dll, symbol, ordinal, slot_rva in imports:
+        if ordinal:
+            image.add_warning(
+                f"ordinal import {symbol!r} from {dll!r} has no portable "
+                "symbol name; it is recorded but not bound")
+            image.imports.append(OutImport(symbol, dll))
+            continue
+        bind_import(dll, symbol, ordinal, slot_rva)
+    for dll, symbol, ordinal, slot_rva in delay_imports:
+        if ordinal:
+            image.imports.append(OutImport(symbol, dll))
+            continue
+        bind_import(dll, symbol, ordinal, slot_rva)
     image.imports.sort(key=lambda item: (item.name.encode("utf-8"),
                                          (item.library or "").encode("utf-8")))
+    image.dependencies = sorted({
+        dll for dll, _symbol, _ordinal, _slot in imports + delay_imports
+    })
     if imports:
         image.add_warning(
-            f"{len(imports)} PE import(s) are recorded in the metadata but "
-            "not bound; the IAT bytes are copied unchanged")
+            f"{len(imports)} PE import(s) are bound through IAT relocations")
     if delay_imports:
         image.add_warning(
-            f"{len(delay_imports)} delay-loaded import(s) are recorded but "
-            "not bound")
+            f"{len(delay_imports)} delay-loaded import(s) are bound through "
+            "IAT relocations")
     if kind == "cuex" and (imports or delay_imports):
         image.add_warning(
-            "the Beta 1.1 CuEx loader rejects non-zero import counts; this "
-            "CuEx is metadata-complete but not runnable until a loader binds "
-            "the recorded imports")
+            "imports are bound through IAT relocations; the target system "
+            "must provide the referenced CuDL libraries")
     if kind == "cuex" and exports:
         image.add_warning(
             "the Beta 1.1 CuEx loader rejects non-zero export counts; exports "

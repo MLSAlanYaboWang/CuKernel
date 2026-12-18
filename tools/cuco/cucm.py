@@ -245,6 +245,7 @@ def build_cucm(
     description: str,
     payloads: dict[str, bytes],
     meta: dict | None = None,
+    resources: dict[str, bytes] | None = None,
 ) -> bytes:
     """Build a canonical CuCm container and return its bytes."""
     name = _validate_name(name)
@@ -270,6 +271,15 @@ def build_cucm(
         members[f"{arch}/{name}.bin"] = payload
     if meta is not None:
         members["meta"] = _validate_meta(meta).encode("utf-8")
+    for path, blob in (resources or {}).items():
+        if not isinstance(path, str) or not path.startswith("resource/"):
+            raise CucoError(
+                f"CuCm resource path {path!r} must start with 'resource/'")
+        if ".." in path.split("/") or "\\" in path or path.endswith("/"):
+            raise CucoError(f"CuCm resource path {path!r} is not safe")
+        if not isinstance(blob, (bytes, bytearray, memoryview)):
+            raise CucoError(f"CuCm resource {path!r} must be bytes")
+        members[path] = bytes(blob)
     return build_mxa(members)
 
 
@@ -320,7 +330,9 @@ def parse_cucm(blob_or_path: Any) -> dict:
             name = _validate_name(x86_name)
 
             allowed = {"description", "meta", x86_path, arm_path}
-            unknown = sorted(path_set - allowed)
+            unknown = sorted(
+                path for path in path_set
+                if path not in allowed and not path.startswith("resource/"))
             if unknown:
                 raise CucmError("unexpected CuCm member(s): " + ", ".join(unknown))
 
@@ -354,6 +366,10 @@ def parse_cucm(blob_or_path: Any) -> dict:
                     )
                 return members[arch]
 
+            resources = {
+                path: reader.read_member(path)
+                for path in paths if path.startswith("resource/")
+            }
             return CucmInfo(
                 {
                     "name": name,
@@ -361,6 +377,7 @@ def parse_cucm(blob_or_path: Any) -> dict:
                     "members": members,
                     "payloads": members,
                     "meta": meta_values,
+                    "resources": resources,
                     "member_names": sorted(paths),
                     "path": source_path,
                     "select": select,

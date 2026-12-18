@@ -1,6 +1,6 @@
 PYTHON ?= python
 
-.PHONY: all run test uefi test-uefi test-reload aarch64 run-aarch64 test-aarch64 test-reload-aarch64 clean
+.PHONY: all run test uefi test-uefi test-reload aarch64 run-aarch64 test-aarch64 test-uefi-aarch64 test-reload-aarch64 clean
 
 all:
 	$(PYTHON) build.py
@@ -31,6 +31,9 @@ run-aarch64:
 
 test-aarch64:
 	$(PYTHON) build.py --arch aarch64 --test
+
+test-uefi-aarch64:
+	$(PYTHON) build.py --arch aarch64 --test-uefi-aarch64
 
 test-reload-aarch64:
 	$(PYTHON) build.py --arch aarch64 --test-reload

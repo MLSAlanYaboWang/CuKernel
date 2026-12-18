@@ -61,5 +61,14 @@ The kernel consumes CuPack directly. MXA remains an optional outer transport.
 | [`CUCM.md`](CUCM.md) | CuCm multi-architecture command module (MXA) |
 | [`CUSH.md`](CUSH.md) | CuSh shell script language and AutoRun |
 | [`CUPK.md`](CUPK.md) | CuPk software package and dependency rules |
-| [`CUIC.md`](CUIC.md) | CuIc 32/64/128 icon archive |
+| [`CUIC.md`](CUIC.md) | CuIc 32/64/128 icon archive, optional raw `CUIR` members |
 | [`CUFS.md`](CUFS.md) | CuFS v1 on-disk filesystem |
+
+## Beta 1.2.0 additions
+
+| Document | Contents |
+|----------|----------|
+| [`CUFO.md`](CUFO.md) | CuFont v1 bitmap font, CuFt, and TrueType loading; Courier 9x16 |
+| [`CUFT.md`](CUFT.md) | CuFt raw 8x16 binary ASCII font (`Courier.CuFt`, 16 bytes/char, 0x00..0xFF) |
+| [`CUDV.md`](CUDV.md) | CuDv v1 dual-architecture driver package |
+| [`CUCM.md`](CUCM.md) | CuCm now carries `resource/*` members (desktop CuIc icons) |
