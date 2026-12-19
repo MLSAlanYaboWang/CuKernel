@@ -89,6 +89,8 @@ AMD64 and AArch64 (arch hooks live in `gui_platform.cpp`):
 - `Gui` reads `cudesktop.cukm` (from `/system/commands` or `/disk1`),
   enumerates `resource/*.cuic` members (using raw `CUIR` RGBA), and sorts the
   icons System/Files/Network/Controls; without a pack it uses built-in tiles.
+  Cooper 2026Y12M extends the window set with Devices, Threads, and
+  Processes and turns Files into a navigable file manager.
 - Top bar shows the desktop title, active theme, and resolution; the taskbar
   has a **Start** button with a popup menu (apps + Exit to CuShell), task
   buttons for each app, and a live uptime clock.
@@ -100,8 +102,9 @@ AMD64 and AArch64 (arch hooks live in `gui_platform.cpp`):
   between three clickable themes (Midnight, Dawn, Forest).
 - On AArch64 QEMU virt the desktop is view-only and serial `Esc` exits.
 
-`tools/cudesktop/build.py` generates the four icons, packs four `.cuic`
-archives, compiles both launcher stubs, and writes
+`tools/cudesktop/build.py` generates the desktop icon set (System, Files,
+Network, Controls, Devices, Threads, Processes), packs one `.cuic` archive
+per icon, compiles both launcher stubs, and writes
 `dist/desktop/cudesktop.cukm`.  `build.py` runs it after the firmware images.
 
 ### CuDv and CuDriver

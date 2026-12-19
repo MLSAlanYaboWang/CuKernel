@@ -32,12 +32,16 @@ from cuco.cuic import build_cuic, pack_rgba  # noqa: E402
 from cuco.cucm import build_cucm  # noqa: E402
 
 SIZES = (32, 64, 128)
-NAMES = ("system", "files", "network", "controls")
+NAMES = ("system", "files", "network", "controls", "devices", "threads",
+         "processes")
 COLORS = {
     "system": (0, 152, 206),
     "files": (46, 168, 112),
     "network": (126, 108, 206),
     "controls": (212, 122, 46),
+    "devices": (200, 84, 76),
+    "threads": (236, 180, 62),
+    "processes": (92, 174, 174),
 }
 LAUNCHER = """\
 #if defined(__x86_64__)
@@ -114,7 +118,7 @@ def _fill_circle(pixels: bytearray, size: int, cx: float, cy: float,
                 _blend(pixels, (y * size + x) * 4, color, alpha)
 
 
-def draw_icon(name: str, size: int) -> bytes:
+def _render_icon(name: str, size: int) -> bytes:
     color = COLORS[name]
     pixels = bytearray(size * size * 4)
     # Rounded tile background with a vertical gradient.
@@ -163,7 +167,7 @@ def draw_icon(name: str, size: int) -> bytes:
                    size * 0.52, white)
         _fill_rect(pixels, size, size * 0.46, size * 0.20, size * 0.54,
                    size * 0.80, white)
-    else:
+    elif name == "controls":
         for index in range(3):
             y = size * (0.30 + index * 0.20)
             _fill_rect(pixels, size, size * 0.20, y - size * 0.035,
@@ -172,7 +176,48 @@ def draw_icon(name: str, size: int) -> bytes:
             _fill_circle(pixels, size, knob_x, y, size * 0.07,
                          COLORS[name])
             _fill_circle(pixels, size, knob_x, y, size * 0.045, white)
-    return _png(size, size, bytes(pixels))
+    elif name == "devices":
+        # Chip body with pins on all four sides.
+        _fill_rect(pixels, size, size * 0.28, size * 0.28, size * 0.72,
+                   size * 0.72, white)
+        _fill_rect(pixels, size, size * 0.38, size * 0.38, size * 0.62,
+                   size * 0.62, COLORS[name])
+        for index in range(3):
+            offset = size * (0.36 + index * 0.14)
+            _fill_rect(pixels, size, offset, size * 0.16,
+                       offset + size * 0.06, size * 0.28, white)
+            _fill_rect(pixels, size, offset, size * 0.72,
+                       offset + size * 0.06, size * 0.84, white)
+            _fill_rect(pixels, size, size * 0.16, offset,
+                       size * 0.28, offset + size * 0.06, white)
+            _fill_rect(pixels, size, size * 0.72, offset,
+                       size * 0.84, offset + size * 0.06, white)
+    elif name == "threads":
+        # Three thread strands with alternating node beads.
+        for index in range(3):
+            y = size * (0.30 + index * 0.20)
+            _fill_rect(pixels, size, size * 0.18, y - size * 0.03,
+                       size * 0.82, y + size * 0.03, white)
+            node_x = size * (0.34 if index != 1 else 0.66)
+            _fill_circle(pixels, size, node_x, y, size * 0.11,
+                         COLORS[name])
+            _fill_circle(pixels, size, node_x, y, size * 0.05, white)
+    else:
+        # Processes: a 2x2 grid of task tiles.
+        for row in range(2):
+            for column in range(2):
+                x0 = size * (0.20 + column * 0.32)
+                y0 = size * (0.20 + row * 0.32)
+                _fill_rect(pixels, size, x0, y0, x0 + size * 0.28,
+                           y0 + size * 0.28, white)
+                _fill_rect(pixels, size, x0 + size * 0.06,
+                           y0 + size * 0.06, x0 + size * 0.22,
+                           y0 + size * 0.22, COLORS[name])
+    return bytes(pixels)
+
+
+def draw_icon(name: str, size: int) -> bytes:
+    return _png(size, size, _render_icon(name, size))
 
 
 def _find(env: str, name: str, candidates: list[Path]) -> Path:
@@ -260,64 +305,7 @@ def build_desktop(output: Path) -> Path:
 
 
 def _raw_rgba(name: str, size: int) -> bytes:
-    # draw_icon renders PNG; render the pixel buffer directly instead.
-    color = COLORS[name]
-    pixels = bytearray(size * size * 4)
-    radius = size * 0.18
-    inset = size * 0.06
-    for y in range(size):
-        shade = 0.78 + 0.22 * (1 - y / max(1, size - 1))
-        tint = tuple(int(channel * shade) for channel in color)
-        for x in range(size):
-            dx = 0.0
-            dy = 0.0
-            if x < inset + radius:
-                dx = inset + radius - x
-            elif x > size - inset - radius:
-                dx = x - (size - inset - radius)
-            if y < inset + radius:
-                dy = inset + radius - y
-            elif y > size - inset - radius:
-                dy = y - (size - inset - radius)
-            if dx * dx + dy * dy <= radius * radius:
-                index = (y * size + x) * 4
-                pixels[index:index + 4] = bytes(
-                    (tint[0], tint[1], tint[2], 255))
-    white = (245, 248, 252)
-    if name == "system":
-        _fill_rect(pixels, size, size * 0.18, size * 0.24, size * 0.82,
-                   size * 0.66, white)
-        _fill_rect(pixels, size, size * 0.14, size * 0.68, size * 0.86,
-                   size * 0.76, white)
-        _fill_rect(pixels, size, size * 0.46, size * 0.66, size * 0.54,
-                   size * 0.80, white)
-        _fill_rect(pixels, size, size * 0.30, size * 0.70, size * 0.70,
-                   size * 0.74, (40, 60, 80))
-    elif name == "files":
-        _fill_rect(pixels, size, size * 0.16, size * 0.30, size * 0.44,
-                   size * 0.42, white)
-        _fill_rect(pixels, size, size * 0.16, size * 0.40, size * 0.84,
-                   size * 0.76, white)
-        _fill_rect(pixels, size, size * 0.22, size * 0.48, size * 0.78,
-                   size * 0.54, (46, 168, 112))
-    elif name == "network":
-        _fill_circle(pixels, size, size / 2, size / 2, size * 0.30, white)
-        _fill_circle(pixels, size, size / 2, size / 2, size * 0.24,
-                     COLORS[name])
-        _fill_rect(pixels, size, size * 0.20, size * 0.48, size * 0.80,
-                   size * 0.52, white)
-        _fill_rect(pixels, size, size * 0.46, size * 0.20, size * 0.54,
-                   size * 0.80, white)
-    else:
-        for index in range(3):
-            y = size * (0.30 + index * 0.20)
-            _fill_rect(pixels, size, size * 0.20, y - size * 0.035,
-                       size * 0.80, y + size * 0.035, white)
-            knob_x = size * (0.38 if index != 1 else 0.66)
-            _fill_circle(pixels, size, knob_x, y, size * 0.07,
-                         COLORS[name])
-            _fill_circle(pixels, size, knob_x, y, size * 0.045, white)
-    return bytes(pixels)
+    return _render_icon(name, size)
 
 
 def main(argv: list[str] | None = None) -> int:

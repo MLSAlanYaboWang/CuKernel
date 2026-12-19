@@ -14,14 +14,17 @@
 #include "heap.hpp"
 #include "lib.hpp"
 #include "net.hpp"
+#include "block.hpp"
+#include "driver.hpp"
+#include "process.hpp"
 
 namespace cu {
 namespace gui {
 
 namespace {
 
-constexpr usize WINDOW_COUNT = 4;
-constexpr usize MAX_ICONS = 6;
+constexpr usize WINDOW_COUNT = 7;
+constexpr usize MAX_ICONS = 8;
 constexpr usize ICON_RASTER = 32;
 constexpr usize ICON_MEMBER_BYTES = cuic::RGBA_HEADER_SIZE +
                                     ICON_RASTER * ICON_RASTER * 4;
@@ -33,8 +36,11 @@ constexpr isize TASK_BAR_HEIGHT = 34;
 constexpr isize TITLE_BAR_HEIGHT = 28;
 constexpr isize LINE_HEIGHT = 18;
 constexpr isize CONTENT_PAD = 10;
-constexpr usize MAX_LINES = 8;
+constexpr usize MAX_LINES = 10;
 constexpr usize LINE_CAPACITY = 72;
+constexpr usize FILE_NAME_CAPACITY = 160;
+constexpr usize FILE_PATH_CAPACITY = 200;
+constexpr u32 MAX_FILE_ENTRIES = 32;
 
 constexpr usize CURSOR_WIDTH = 12;
 constexpr usize CURSOR_HEIGHT = 19;
@@ -66,6 +72,9 @@ enum App : u8 {
     APP_FILES = 1,
     APP_NETWORK = 2,
     APP_CONTROLS = 3,
+    APP_DEVICES = 4,
+    APP_THREADS = 5,
+    APP_PROCESSES = 6,
 };
 
 struct Theme {
@@ -145,6 +154,7 @@ char g_font_summary[48];
 
 isize g_screen_width = 0;
 isize g_screen_height = 0;
+isize g_icon_cell_height = ICON_CELL_HEIGHT;
 
 i32 g_cursor_x = 0;
 i32 g_cursor_y = 0;
@@ -166,12 +176,80 @@ char g_display_line[48];
 char g_pointer_line[56];
 char g_resolution_line[48];
 
+enum class FileItemKind : u8 {
+    None = 0,
+    Parent,
+    Directory,
+    File,
+};
+
+struct FileEntry {
+    FileItemKind kind;
+    u32 size;
+    char name[FILE_NAME_CAPACITY];
+};
+
+struct FileItem {
+    FileItemKind kind;
+    u32 size;
+    char name[FILE_NAME_CAPACITY];
+};
+
+struct FileView {
+    char path[FILE_PATH_CAPACITY];
+    char status[LINE_CAPACITY];
+    FileEntry entries[MAX_FILE_ENTRIES];
+    FileItem items[MAX_LINES];
+    u32 entry_count;
+    u32 total_count;
+    u32 item_count;
+    u32 page;
+    u32 page_count;
+    u32 items_per_page;
+    bool truncated;
+    bool has_parent;
+    bool list_failed;
+};
+
+FileView g_files_view;
+
+constexpr u32 THREAD_SLOT_COUNT = 32;
+
+struct ThreadSnapshot {
+    int id;
+    const char* name;
+    thread::State state;
+    usize stack_bytes;
+    bool current;
+    bool suspended;
+};
+
+ThreadSnapshot g_thread_snapshots[THREAD_SLOT_COUNT];
+u32 g_thread_snapshot_count = 0;
+u32 g_threads_page = 0;
+
+struct ProcessSnapshot {
+    u32 slot;
+    u32 id;
+    u32 pid;
+    u32 thread_id;
+    process::State state;
+    i32 exit_code;
+    char name[process::MAX_NAME];
+};
+
+ProcessSnapshot g_process_snapshots[process::MAX_PROCESSES];
+u32 g_process_snapshot_count = 0;
+u32 g_processes_page = 0;
+
 const char* const APP_TITLES[WINDOW_COUNT] = {
     "System", "Files", "Network", "Controls",
+    "Devices", "Threads", "Processes",
 };
 
 const char* const APP_ICON_NAMES[WINDOW_COUNT] = {
     "System", "Files", "Network", "Controls",
+    "Devices", "Threads", "Processes",
 };
 
 const u8 APP_ACCENTS[WINDOW_COUNT][3] = {
@@ -179,6 +257,9 @@ const u8 APP_ACCENTS[WINDOW_COUNT][3] = {
     {46, 168, 112},
     {126, 108, 206},
     {212, 122, 46},
+    {200, 84, 76},
+    {236, 180, 62},
+    {92, 174, 174},
 };
 
 bool equals_ci(const char* left, const char* right)
@@ -197,6 +278,21 @@ bool equals_ci(const char* left, const char* right)
         }
     }
     return *left == '\0' && *right == '\0';
+}
+
+void copy_text(char* output, usize capacity, const char* input)
+{
+    if (output == nullptr || capacity == 0) {
+        return;
+    }
+    usize index = 0;
+    if (input != nullptr) {
+        while (input[index] != '\0' && index + 1 < capacity) {
+            output[index] = input[index];
+            ++index;
+        }
+    }
+    output[index] = '\0';
 }
 
 isize clamp_value(isize value, isize low, isize high)
@@ -504,6 +600,15 @@ App app_for_label(const char* label)
     if (equals_ci(label, "CONTROLS")) {
         return APP_CONTROLS;
     }
+    if (equals_ci(label, "DEVICES")) {
+        return APP_DEVICES;
+    }
+    if (equals_ci(label, "THREADS")) {
+        return APP_THREADS;
+    }
+    if (equals_ci(label, "PROCESSES")) {
+        return APP_PROCESSES;
+    }
     return APP_SYSTEM;
 }
 
@@ -662,31 +767,737 @@ void build_display_lines()
                 platform::framebuffer_label());
 }
 
-struct FileScan {
-    usize next_row;
-};
-
-bool file_scan_entry(const fs::Entry& entry, void* context)
+int compare_names_ci(const char* left, const char* right)
 {
-    auto* scan = static_cast<FileScan*>(context);
-    if (scan->next_row >= MAX_LINES - 1) {
-        return false;
+    while (*left != '\0' && *right != '\0') {
+        char a = *left++;
+        char b = *right++;
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return a < b ? -1 : 1;
+        }
     }
-    line_clear(APP_FILES, scan->next_row);
-    const usize max_name = LINE_CAPACITY - 3;
-    char name[LINE_CAPACITY];
+    if (*left == *right) {
+        return 0;
+    }
+    return *left == '\0' ? -1 : 1;
+}
+
+bool file_entry_callback(const fs::Entry& entry, void* context)
+{
+    auto* view = static_cast<FileView*>(context);
+    ++view->total_count;
+    if (view->entry_count >= MAX_FILE_ENTRIES) {
+        view->truncated = true;
+        return true;
+    }
+    FileEntry& row = view->entries[view->entry_count];
+    row.kind = entry.directory ? FileItemKind::Directory : FileItemKind::File;
+    row.size = entry.size;
     usize length = 0;
-    while (entry.name[length] != '\0' && length + 1 < max_name) {
-        name[length] = entry.name[length];
+    while (entry.name[length] != '\0' && length + 1 < FILE_NAME_CAPACITY) {
+        row.name[length] = entry.name[length];
         ++length;
     }
-    name[length] = '\0';
-    line_append(APP_FILES, scan->next_row, name);
-    if (entry.directory) {
-        line_append(APP_FILES, scan->next_row, "/");
-    }
-    ++scan->next_row;
+    row.name[length] = '\0';
+    ++view->entry_count;
     return true;
+}
+
+void sort_file_entries(FileView& view)
+{
+    for (u32 index = 1; index < view.entry_count; ++index) {
+        FileEntry key = view.entries[index];
+        u32 position = index;
+        while (position > 0) {
+            const FileEntry& previous = view.entries[position - 1];
+            const bool previous_dir =
+                previous.kind == FileItemKind::Directory;
+            const bool key_dir = key.kind == FileItemKind::Directory;
+            int order = 0;
+            if (previous_dir != key_dir) {
+                order = previous_dir ? -1 : 1;
+            } else {
+                order = compare_names_ci(previous.name, key.name);
+            }
+            if (order <= 0) {
+                break;
+            }
+            view.entries[position] = view.entries[position - 1];
+            --position;
+        }
+        view.entries[position] = key;
+    }
+}
+
+void file_parent_path(const char* path, char* output, usize capacity)
+{
+    if (capacity == 0) {
+        return;
+    }
+    output[0] = '\0';
+    const usize length = strlen(path);
+    if (length <= 6) {
+        return;
+    }
+    copy_text(output, capacity, path);
+    char* last = nullptr;
+    for (char* cursor = output; *cursor != '\0'; ++cursor) {
+        if (*cursor == '/') {
+            last = cursor;
+        }
+    }
+    if (last != nullptr && last - output >= 6) {
+        *last = '\0';
+    } else {
+        output[0] = '\0';
+    }
+}
+
+u32 file_volume_index(const char* path)
+{
+    if (path != nullptr && path[0] == '/' && path[1] == 'd' &&
+        path[2] == 'i' && path[3] == 's' && path[4] == 'k' &&
+        path[5] >= '1' && path[5] <= '4' &&
+        (path[6] == '\0' || path[6] == '/')) {
+        return static_cast<u32>(path[5] - '1');
+    }
+    return 0;
+}
+
+void file_line_for_entry(usize row, const FileEntry& entry)
+{
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    if (entry.kind == FileItemKind::Directory) {
+        position = append_text(text, sizeof(text), position, "[DIR] ");
+        usize index = 0;
+        while (entry.name[index] != '\0' && position + 2 < sizeof(text)) {
+            text[position++] = entry.name[index++];
+        }
+        if (entry.name[index] == '\0') {
+            text[position++] = '/';
+        }
+        text[position] = '\0';
+    } else {
+        position = append_text(text, sizeof(text), position, "      ");
+        char size_text[24];
+        usize size_position = 0;
+        size_position = append_u64(size_text, sizeof(size_text), size_position,
+                                   static_cast<u64>(entry.size));
+        size_text[size_position++] = 'B';
+        size_text[size_position] = '\0';
+        const usize reserve = size_position + 4;
+        usize index = 0;
+        while (entry.name[index] != '\0' &&
+               position + 1 + reserve < sizeof(text)) {
+            text[position++] = entry.name[index++];
+        }
+        text[position] = '\0';
+        position = append_text(text, sizeof(text), position, "  ");
+        position = append_text(text, sizeof(text), position, size_text);
+    }
+    line_set(APP_FILES, row, text);
+}
+
+void set_files_footer(FileView& view)
+{
+    const usize row = MAX_LINES - 1;
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    if (view.status[0] != '\0') {
+        line_set(APP_FILES, row, view.status);
+        return;
+    }
+    if (view.page_count > 1) {
+        const bool last = view.page + 1 >= view.page_count;
+        position = append_text(text, sizeof(text), position,
+                               last ? "<< First page (click)  page "
+                                    : ">> Next page (click)  page ");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(view.page + 1));
+        position = append_text(text, sizeof(text), position, "/");
+        (void)append_u64(text, sizeof(text), position,
+                         static_cast<u64>(view.page_count));
+        line_set(APP_FILES, row, text);
+        return;
+    }
+    if (view.truncated) {
+        position = append_text(text, sizeof(text), position, "Showing ");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(view.entry_count));
+        position = append_text(text, sizeof(text), position, " of ");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(view.total_count));
+        position = append_text(text, sizeof(text), position, " entries");
+    } else {
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(view.total_count));
+        position = append_text(
+            text, sizeof(text), position,
+            view.total_count == 1 ? " item  click to refresh"
+                                  : " items  click a folder");
+    }
+    line_set(APP_FILES, row, text);
+}
+
+void refresh_files()
+{
+    FileView& view = g_files_view;
+    for (usize row = 0; row < MAX_LINES; ++row) {
+        line_clear(APP_FILES, row);
+        view.items[row].kind = FileItemKind::None;
+        view.items[row].size = 0;
+        view.items[row].name[0] = '\0';
+    }
+    if (view.path[0] == '\0') {
+        usize position = 0;
+        view.path[0] = '\0';
+        append_text(view.path, sizeof(view.path), position, "/disk1");
+    }
+    view.entry_count = 0;
+    view.total_count = 0;
+    view.truncated = false;
+    view.list_failed = false;
+    view.has_parent = false;
+    view.item_count = 0;
+    view.page_count = 1;
+    view.status[0] = '\0';
+    line_set(APP_FILES, 0, view.path);
+    const u32 volume = file_volume_index(view.path);
+    if (!fs::mounted(volume)) {
+        view.list_failed = true;
+        view.page = 0;
+        line_set(APP_FILES, 1, "No volume mounted");
+        line_set(APP_FILES, 2, "Use FormatDisk in CuShell");
+        finish_lines(APP_FILES, 3);
+        return;
+    }
+    if (!fs::list(view.path, file_entry_callback, &view)) {
+        view.list_failed = true;
+        view.page = 0;
+        line_set(APP_FILES, 1, "Cannot list this directory");
+        finish_lines(APP_FILES, 2);
+        return;
+    }
+    sort_file_entries(view);
+    char parent[FILE_PATH_CAPACITY];
+    file_parent_path(view.path, parent, sizeof(parent));
+    view.has_parent = parent[0] != '\0';
+    view.items_per_page = MAX_LINES - 2;
+    view.item_count =
+        view.entry_count + (view.has_parent ? 1U : 0U);
+    if (view.item_count == 0) {
+        line_set(APP_FILES, 1, "(empty)");
+    }
+    view.page_count =
+        view.item_count == 0
+            ? 1
+            : (view.item_count + view.items_per_page - 1) /
+                  view.items_per_page;
+    if (view.page >= view.page_count) {
+        view.page = 0;
+    }
+    const u32 first = view.page * view.items_per_page;
+    for (u32 slot = 0; slot < view.items_per_page; ++slot) {
+        const u32 index = first + slot;
+        if (index >= view.item_count) {
+            break;
+        }
+        const usize row = 1 + static_cast<usize>(slot);
+        if (view.has_parent && index == 0) {
+            FileItem& item = view.items[row];
+            item.kind = FileItemKind::Parent;
+            item.size = 0;
+            copy_text(item.name, sizeof(item.name), "..");
+            line_set(APP_FILES, row, "[UP]  ..");
+            continue;
+        }
+        const u32 entry_index =
+            index - (view.has_parent ? 1U : 0U);
+        const FileEntry& entry = view.entries[entry_index];
+        FileItem& item = view.items[row];
+        item.kind = entry.kind;
+        item.size = entry.size;
+        copy_text(item.name, sizeof(item.name), entry.name);
+        file_line_for_entry(row, entry);
+    }
+    finish_lines(APP_FILES, MAX_LINES);
+    set_files_footer(view);
+}
+
+void handle_files_click(const Window& window, isize x, isize y)
+{
+    FileView& view = g_files_view;
+    const isize content_y = window.y + TITLE_BAR_HEIGHT + CONTENT_PAD;
+    const isize relative = y - content_y;
+    if (relative >= 0 && x >= window.x + 8 &&
+        x < window.x + window.width - 8) {
+        const usize row = static_cast<usize>(relative / LINE_HEIGHT);
+        if (row < MAX_LINES && row == MAX_LINES - 1) {
+            if (view.page_count > 1) {
+                view.page = (view.page + 1) % view.page_count;
+            } else {
+                view.page = 0;
+            }
+            refresh_files();
+            return;
+        }
+        if (row >= 1 && row < MAX_LINES) {
+            const FileItem& item = view.items[row];
+            if (item.kind == FileItemKind::Parent) {
+                char parent[FILE_PATH_CAPACITY];
+                file_parent_path(view.path, parent, sizeof(parent));
+                if (parent[0] != '\0') {
+                    usize position = 0;
+                    view.path[0] = '\0';
+                    append_text(view.path, sizeof(view.path), position,
+                                parent);
+                    view.page = 0;
+                }
+                refresh_files();
+                return;
+            }
+            if (item.kind == FileItemKind::Directory) {
+                char joined[FILE_PATH_CAPACITY];
+                usize position = 0;
+                joined[0] = '\0';
+                position = append_text(joined, sizeof(joined), position,
+                                       view.path);
+                if (position > 0 && joined[position - 1] != '/') {
+                    if (position + 1 < sizeof(joined)) {
+                        joined[position++] = '/';
+                        joined[position] = '\0';
+                    }
+                }
+                append_text(joined, sizeof(joined), position, item.name);
+                position = 0;
+                view.path[0] = '\0';
+                append_text(view.path, sizeof(view.path), position, joined);
+                view.page = 0;
+                refresh_files();
+                return;
+            }
+            if (item.kind == FileItemKind::File) {
+                char text[LINE_CAPACITY];
+                usize position = 0;
+                text[0] = '\0';
+                position = append_text(text, sizeof(text), position, "File: ");
+                usize index = 0;
+                while (item.name[index] != '\0' &&
+                       position + 16 < sizeof(text)) {
+                    text[position++] = item.name[index++];
+                }
+                text[position] = '\0';
+                position = append_text(text, sizeof(text), position, " (");
+                position = append_u64(text, sizeof(text), position,
+                                      static_cast<u64>(item.size));
+                append_text(text, sizeof(text), position, " B)");
+                copy_text(view.status, sizeof(view.status), text);
+                set_files_footer(view);
+                return;
+            }
+        }
+    }
+    view.page = 0;
+    refresh_files();
+}
+
+void refresh_devices()
+{
+    for (usize row = 0; row < MAX_LINES; ++row) {
+        line_clear(APP_DEVICES, row);
+    }
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    const u32 disks = block::count();
+    position = append_text(text, sizeof(text), position, "Block devices: ");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(disks));
+    line_set(APP_DEVICES, 0, text);
+
+    usize row = 1;
+    const usize max_disk_rows = 3;
+    u32 shown = 0;
+    for (u32 index = 0; index < disks && shown < max_disk_rows; ++index) {
+        const block::Device* disk = block::device(index);
+        if (disk == nullptr) {
+            continue;
+        }
+        position = 0;
+        text[0] = '\0';
+        position = append_text(text, sizeof(text), position, "  ");
+        position = append_text(text, sizeof(text), position,
+                               disk->name != nullptr ? disk->name : "?");
+        position = append_text(text, sizeof(text), position, "  ");
+        const u64 mib = disk->sector_count * block::SECTOR_SIZE /
+                        (1024 * 1024);
+        position = append_u64(text, sizeof(text), position, mib);
+        position = append_text(text, sizeof(text), position, " MiB ");
+        position = append_text(text, sizeof(text), position,
+                               disk->writable ? "rw" : "ro");
+        if (disk->boot) {
+            position = append_text(text, sizeof(text), position, " boot");
+        } else {
+            for (u32 volume = 0; volume < fs::MAX_VOLUMES; ++volume) {
+                if (block::data_device(volume) == disk &&
+                    fs::mounted(volume)) {
+                    position = append_text(text, sizeof(text), position,
+                                           " /disk");
+                    position = append_u64(text, sizeof(text), position,
+                                          static_cast<u64>(volume + 1));
+                    position = append_text(text, sizeof(text), position, " ");
+                    position = append_text(text, sizeof(text), position,
+                                           fs::format_name(volume));
+                    break;
+                }
+            }
+        }
+        line_set(APP_DEVICES, row++, text);
+        ++shown;
+    }
+    if (disks > shown && row < MAX_LINES - 1) {
+        position = 0;
+        text[0] = '\0';
+        position = append_text(text, sizeof(text), position, "  (+");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(disks - shown));
+        append_text(text, sizeof(text), position, " more devices)");
+        line_set(APP_DEVICES, row++, text);
+    }
+
+    const u32 drivers = driver::scan();
+    if (row < MAX_LINES - 1) {
+        position = 0;
+        text[0] = '\0';
+        position = append_text(text, sizeof(text), position, "Drivers: ");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(drivers));
+        line_set(APP_DEVICES, row++, text);
+        u32 index = 0;
+        while (index < drivers && row < MAX_LINES - 1) {
+            const u32 remaining_rows =
+                static_cast<u32>(MAX_LINES - 1) - static_cast<u32>(row);
+            if (drivers - index > remaining_rows) {
+                position = 0;
+                text[0] = '\0';
+                position = append_text(text, sizeof(text), position, "  (+");
+                position = append_u64(text, sizeof(text), position,
+                                      static_cast<u64>(drivers - index));
+                append_text(text, sizeof(text), position, " more drivers)");
+                line_set(APP_DEVICES, row++, text);
+                break;
+            }
+            driver::Info info{};
+            if (driver::info(index, info)) {
+                position = 0;
+                text[0] = '\0';
+                position = append_text(text, sizeof(text), position, "  ");
+                position = append_text(text, sizeof(text), position,
+                                       info.name);
+                position = append_text(text, sizeof(text), position, " ");
+                position = append_text(text, sizeof(text), position,
+                                       info.version);
+                if ((info.flags & driver::FLAG_LOADED) != 0) {
+                    append_text(text, sizeof(text), position, " [loaded]");
+                }
+                line_set(APP_DEVICES, row++, text);
+            }
+            ++index;
+        }
+    }
+
+    position = 0;
+    text[0] = '\0';
+    position = append_text(text, sizeof(text), position, "Network: ");
+    if (net::has_network_device()) {
+        position = append_text(text, sizeof(text), position,
+                               net::device_name());
+        position = append_text(text, sizeof(text), position, " ");
+        char address[24];
+        net::format_ipv4(net::local_ipv4(), address, sizeof(address));
+        append_text(text, sizeof(text), position, address);
+    } else {
+        append_text(text, sizeof(text), position, "none");
+    }
+    line_set(APP_DEVICES, MAX_LINES - 1, text);
+    finish_lines(APP_DEVICES, MAX_LINES);
+}
+
+const char* thread_state_name(thread::State state)
+{
+    switch (state) {
+    case thread::State::Unused:
+        return "Unused";
+    case thread::State::Ready:
+        return "Ready";
+    case thread::State::Running:
+        return "Running";
+    case thread::State::Blocked:
+        return "Blocked";
+    case thread::State::Dead:
+        return "Dead";
+    }
+    return "?";
+}
+
+void append_pager(App app, usize row, u32 page, u32 page_count)
+{
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    const bool last = page + 1 >= page_count;
+    position = append_text(text, sizeof(text), position,
+                           last ? "<< First page (click)  page "
+                                : ">> Next page (click)  page ");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(page + 1));
+    position = append_text(text, sizeof(text), position, "/");
+    (void)append_u64(text, sizeof(text), position,
+                     static_cast<u64>(page_count));
+    line_set(app, row, text);
+}
+
+void refresh_threads()
+{
+    for (usize row = 0; row < MAX_LINES; ++row) {
+        line_clear(APP_THREADS, row);
+    }
+    g_thread_snapshot_count = 0;
+    const int current = thread::current_id();
+    for (u32 id = 0; id < THREAD_SLOT_COUNT; ++id) {
+        thread::Info info{};
+        if (!thread::info(static_cast<int>(id), info)) {
+            continue;
+        }
+        ThreadSnapshot& snapshot =
+            g_thread_snapshots[g_thread_snapshot_count++];
+        snapshot.id = static_cast<int>(id);
+        snapshot.name = info.name != nullptr ? info.name : "?";
+        snapshot.state = info.state;
+        snapshot.stack_bytes = info.stack_bytes;
+        snapshot.current = static_cast<int>(id) == current;
+        snapshot.suspended = thread::suspended(static_cast<int>(id));
+    }
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    position = append_text(text, sizeof(text), position, "Threads: ");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(g_thread_snapshot_count));
+    position = append_text(text, sizeof(text), position, "  current #");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(current < 0 ? 0 : current));
+    line_set(APP_THREADS, 0, text);
+
+    const u32 per_page = static_cast<u32>(MAX_LINES - 2);
+    const u32 total = g_thread_snapshot_count;
+    const u32 page_count =
+        total == 0 ? 1 : (total + per_page - 1) / per_page;
+    if (g_threads_page >= page_count) {
+        g_threads_page = 0;
+    }
+    const u32 first = g_threads_page * per_page;
+    for (u32 slot = 0; slot < per_page; ++slot) {
+        const u32 index = first + slot;
+        if (index >= total) {
+            break;
+        }
+        const ThreadSnapshot& snapshot = g_thread_snapshots[index];
+        position = 0;
+        text[0] = '\0';
+        position = append_text(text, sizeof(text), position, "#");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(snapshot.id));
+        position = append_text(text, sizeof(text), position, " ");
+        usize name_index = 0;
+        while (snapshot.name[name_index] != '\0' && name_index < 20 &&
+               position + 1 < sizeof(text)) {
+            text[position++] = snapshot.name[name_index++];
+        }
+        text[position] = '\0';
+        position = append_text(text, sizeof(text), position, " ");
+        position = append_text(text, sizeof(text), position,
+                               thread_state_name(snapshot.state));
+        if (snapshot.stack_bytes != 0) {
+            position = append_text(text, sizeof(text), position, " ");
+            position = append_u64(text, sizeof(text), position,
+                                  snapshot.stack_bytes / 1024);
+            position = append_text(text, sizeof(text), position, "K");
+        }
+        if (snapshot.current) {
+            position = append_text(text, sizeof(text), position, " *");
+        }
+        if (snapshot.suspended) {
+            append_text(text, sizeof(text), position, " paused");
+        }
+        line_set(APP_THREADS, 1 + slot, text);
+    }
+    if (page_count > 1) {
+        append_pager(APP_THREADS, MAX_LINES - 1, g_threads_page,
+                     page_count);
+    } else {
+        line_set(APP_THREADS, MAX_LINES - 1, "Click to refresh");
+    }
+    finish_lines(APP_THREADS, MAX_LINES);
+}
+
+void handle_threads_click(const Window& window, isize x, isize y)
+{
+    const isize content_y = window.y + TITLE_BAR_HEIGHT + CONTENT_PAD;
+    const isize relative = y - content_y;
+    if (relative >= 0 && x >= window.x + 8 &&
+        x < window.x + window.width - 8) {
+        const usize row = static_cast<usize>(relative / LINE_HEIGHT);
+        const u32 per_page = static_cast<u32>(MAX_LINES - 2);
+        const u32 total = g_thread_snapshot_count;
+        const u32 page_count =
+            total == 0 ? 1 : (total + per_page - 1) / per_page;
+        if (row == MAX_LINES - 1 && page_count > 1) {
+            g_threads_page = (g_threads_page + 1) % page_count;
+        } else if (row == MAX_LINES - 1) {
+            g_threads_page = 0;
+        }
+    }
+    refresh_threads();
+}
+
+const char* process_state_name(process::State state)
+{
+    switch (state) {
+    case process::State::Unused:
+        return "Unused";
+    case process::State::Running:
+        return "Running";
+    case process::State::Done:
+        return "Done";
+    }
+    return "?";
+}
+
+void refresh_processes()
+{
+    for (usize row = 0; row < MAX_LINES; ++row) {
+        line_clear(APP_PROCESSES, row);
+    }
+    g_process_snapshot_count = 0;
+    for (u32 slot = 0; slot < process::MAX_PROCESSES; ++slot) {
+        process::Info info{};
+        if (!process::info(slot, info)) {
+            continue;
+        }
+        ProcessSnapshot& snapshot =
+            g_process_snapshots[g_process_snapshot_count++];
+        snapshot.slot = slot;
+        snapshot.id = info.id;
+        snapshot.pid = info.pid;
+        snapshot.thread_id = info.thread_id;
+        snapshot.state = info.state;
+        snapshot.exit_code = info.exit_code;
+        copy_text(snapshot.name, sizeof(snapshot.name),
+                  info.name != nullptr ? info.name : "?");
+    }
+    char text[LINE_CAPACITY];
+    usize position = 0;
+    text[0] = '\0';
+    position = append_text(text, sizeof(text), position, "Processes: ");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(g_process_snapshot_count));
+    position = append_text(text, sizeof(text), position, "  current pid ");
+    position = append_u64(text, sizeof(text), position,
+                          static_cast<u64>(process::current_pid()));
+    line_set(APP_PROCESSES, 0, text);
+
+    const u32 per_page = static_cast<u32>(MAX_LINES - 2);
+    const u32 total = g_process_snapshot_count;
+    const u32 page_count =
+        total == 0 ? 1 : (total + per_page - 1) / per_page;
+    if (g_processes_page >= page_count) {
+        g_processes_page = 0;
+    }
+    if (total == 0) {
+        line_set(APP_PROCESSES, 1, "No user processes");
+    }
+    const u32 first = g_processes_page * per_page;
+    for (u32 slot = 0; slot < per_page; ++slot) {
+        const u32 index = first + slot;
+        if (index >= total) {
+            break;
+        }
+        const ProcessSnapshot& snapshot = g_process_snapshots[index];
+        position = 0;
+        text[0] = '\0';
+        position = append_text(text, sizeof(text), position, "pid ");
+        position = append_u64(text, sizeof(text), position,
+                              static_cast<u64>(snapshot.pid));
+        position = append_text(text, sizeof(text), position, " t#");
+        if (snapshot.thread_id >= 0) {
+            position = append_u64(text, sizeof(text), position,
+                                  static_cast<u64>(snapshot.thread_id));
+        } else {
+            position = append_text(text, sizeof(text), position, "-");
+        }
+        position = append_text(text, sizeof(text), position, " ");
+        position = append_text(text, sizeof(text), position,
+                               process_state_name(snapshot.state));
+        if (snapshot.state == process::State::Done) {
+            position = append_text(text, sizeof(text), position, " exit=");
+            if (snapshot.exit_code < 0) {
+                position = append_text(text, sizeof(text), position, "-");
+                position = append_u64(
+                    text, sizeof(text), position,
+                    static_cast<u64>(
+                        -static_cast<i64>(snapshot.exit_code)));
+            } else {
+                position = append_u64(
+                    text, sizeof(text), position,
+                    static_cast<u64>(snapshot.exit_code));
+            }
+        }
+        position = append_text(text, sizeof(text), position, " ");
+        usize name_index = 0;
+        while (snapshot.name[name_index] != '\0' && name_index < 24 &&
+               position + 1 < sizeof(text)) {
+            text[position++] = snapshot.name[name_index++];
+        }
+        text[position] = '\0';
+        line_set(APP_PROCESSES, 1 + slot, text);
+    }
+    if (page_count > 1) {
+        append_pager(APP_PROCESSES, MAX_LINES - 1, g_processes_page,
+                     page_count);
+    } else {
+        line_set(APP_PROCESSES, MAX_LINES - 1, "Click to refresh");
+    }
+    finish_lines(APP_PROCESSES, MAX_LINES);
+}
+
+void handle_processes_click(const Window& window, isize x, isize y)
+{
+    const isize content_y = window.y + TITLE_BAR_HEIGHT + CONTENT_PAD;
+    const isize relative = y - content_y;
+    if (relative >= 0 && x >= window.x + 8 &&
+        x < window.x + window.width - 8) {
+        const usize row = static_cast<usize>(relative / LINE_HEIGHT);
+        const u32 per_page = static_cast<u32>(MAX_LINES - 2);
+        const u32 total = g_process_snapshot_count;
+        const u32 page_count =
+            total == 0 ? 1 : (total + per_page - 1) / per_page;
+        if (row == MAX_LINES - 1 && page_count > 1) {
+            g_processes_page = (g_processes_page + 1) % page_count;
+        } else if (row == MAX_LINES - 1) {
+            g_processes_page = 0;
+        }
+    }
+    refresh_processes();
 }
 
 void refresh_system()
@@ -704,36 +1515,6 @@ void refresh_system()
     line_set(APP_SYSTEM, 6, "Boot ABI : ");
     line_append(APP_SYSTEM, 6, platform::boot_line());
     finish_lines(APP_SYSTEM, 7);
-}
-
-void refresh_files()
-{
-    for (usize row = 0; row < MAX_LINES; ++row) {
-        line_clear(APP_FILES, row);
-    }
-    line_set(APP_FILES, 0, "Mounted volumes");
-    if (fs::mounted(0)) {
-        line_set(APP_FILES, 1, "/disk1 (");
-        line_append(APP_FILES, 1, fs::format_name(0));
-        line_append(APP_FILES, 1, ")");
-        FileScan scan{2};
-        (void)fs::list("/disk1", file_scan_entry, &scan);
-        if (scan.next_row == 2) {
-            line_set(APP_FILES, 2, "(empty)");
-            finish_lines(APP_FILES, 3);
-            return;
-        }
-        if (scan.next_row >= MAX_LINES - 1) {
-            line_set(APP_FILES, MAX_LINES - 1, "(more)");
-        }
-        finish_lines(APP_FILES, scan.next_row + 1 < MAX_LINES
-                                    ? scan.next_row
-                                    : MAX_LINES - 1);
-        return;
-    }
-    line_set(APP_FILES, 1, "No volume mounted");
-    line_set(APP_FILES, 2, "Use Format disk1 in CuShell");
-    finish_lines(APP_FILES, 3);
 }
 
 void refresh_network()
@@ -804,6 +1585,15 @@ void refresh_app(App app)
     case APP_CONTROLS:
         refresh_controls();
         break;
+    case APP_DEVICES:
+        refresh_devices();
+        break;
+    case APP_THREADS:
+        refresh_threads();
+        break;
+    case APP_PROCESSES:
+        refresh_processes();
+        break;
     }
 }
 
@@ -825,7 +1615,7 @@ void layout()
         width1 = width_limit;
     }
     isize height1 = g_screen_height * 34 / 100;
-    height1 = clamp_value(height1, 210, 270);
+    height1 = clamp_value(height1, 240, 270);
     const isize height_limit =
         g_screen_height - TOP_BAR_HEIGHT - TASK_BAR_HEIGHT - margin * 2;
     if (height1 > height_limit) {
@@ -838,7 +1628,7 @@ void layout()
         width2 = width_limit;
     }
     isize height2 = g_screen_height * 28 / 100;
-    height2 = clamp_value(height2, 170, 220);
+    height2 = clamp_value(height2, 220, 250);
     if (height2 > height_limit) {
         height2 = height_limit;
     }
@@ -847,10 +1637,40 @@ void layout()
     if (lower + height2 > g_screen_height - TASK_BAR_HEIGHT - margin) {
         lower = g_screen_height - TASK_BAR_HEIGHT - margin - height2;
     }
+    if (lower < TOP_BAR_HEIGHT + margin) {
+        lower = TOP_BAR_HEIGHT + margin;
+    }
+
+    // Shrink the icon cell height when the column would overflow the
+    // desktop below the top bar and above the task bar.
+    g_icon_cell_height = ICON_CELL_HEIGHT;
+    if (g_icon_count != 0) {
+        const isize available =
+            g_screen_height - TASK_BAR_HEIGHT - 8 -
+            (TOP_BAR_HEIGHT + 18);
+        const isize per_icon =
+            available / static_cast<isize>(g_icon_count);
+        if (per_icon < g_icon_cell_height) {
+            g_icon_cell_height =
+                per_icon < 64 ? 64 : per_icon;
+        }
+    }
 
     auto place = [&](App app, isize x, isize y, isize width, isize height,
                      bool visible) {
         Window& window = g_windows[app];
+        if (x + width > g_screen_width) {
+            x = g_screen_width - width;
+        }
+        if (y + height > g_screen_height - TASK_BAR_HEIGHT) {
+            y = g_screen_height - TASK_BAR_HEIGHT - height;
+        }
+        if (x < 0) {
+            x = 0;
+        }
+        if (y < TOP_BAR_HEIGHT) {
+            y = TOP_BAR_HEIGHT;
+        }
         window.x = x;
         window.y = y;
         window.width = width;
@@ -872,9 +1692,14 @@ void layout()
     place(APP_CONTROLS, g_screen_width - margin - width2,
           g_screen_height - TASK_BAR_HEIGHT - margin - height2, width2,
           height2, true);
-    place(APP_FILES, left, lower, width2, height2, false);
+    place(APP_FILES, left, lower, width1, height2, false);
     place(APP_NETWORK, g_screen_width - margin - width1,
           TOP_BAR_HEIGHT + margin, width1, height1, false);
+    place(APP_DEVICES, left + 16, TOP_BAR_HEIGHT + margin + 16, width1,
+          height1, false);
+    place(APP_THREADS, g_screen_width - margin - width1 - 16,
+          lower - 16, width1, height1, false);
+    place(APP_PROCESSES, left + 32, lower - 32, width1, height1, false);
     for (usize index = 0; index < WINDOW_COUNT; ++index) {
         g_order[index] = static_cast<u32>(index);
     }
@@ -950,9 +1775,9 @@ bool icon_hover(const DesktopIcon& icon, u32 index)
     }
     const isize left = 18;
     const isize top = TOP_BAR_HEIGHT + 18 +
-                      static_cast<isize>(index) * ICON_CELL_HEIGHT;
+                      static_cast<isize>(index) * g_icon_cell_height;
     return g_cursor_x >= left - 6 && g_cursor_x < left + ICON_CELL_WIDTH - 10 &&
-           g_cursor_y >= top - 6 && g_cursor_y < top + ICON_CELL_HEIGHT - 10;
+           g_cursor_y >= top - 6 && g_cursor_y < top + g_icon_cell_height - 10;
 }
 
 void paint_icons()
@@ -964,11 +1789,11 @@ void paint_icons()
         const bool hover = icon_hover(icon, index);
         framebuffer::fill_rect(x - 6, y - 6,
                                static_cast<usize>(ICON_CELL_WIDTH - 4),
-                               static_cast<usize>(ICON_CELL_HEIGHT - 4),
+                               static_cast<usize>(g_icon_cell_height - 4),
                                tile_color());
         framebuffer::draw_rect(x - 6, y - 6,
                                static_cast<usize>(ICON_CELL_WIDTH - 4),
-                               static_cast<usize>(ICON_CELL_HEIGHT - 4),
+                               static_cast<usize>(g_icon_cell_height - 4),
                                hover ? accent_color() : tile_border_color());
         if (icon.loaded) {
             for (isize row = 0; row < ICON_DRAW_SIZE; ++row) {
@@ -995,7 +1820,7 @@ void paint_icons()
         framebuffer::draw_text(
             x + (ICON_DRAW_SIZE - static_cast<isize>(label_width)) / 2,
             y + ICON_DRAW_SIZE + 4, icon.label, text_color());
-        y += ICON_CELL_HEIGHT;
+        y += g_icon_cell_height;
     }
 }
 
@@ -1005,10 +1830,10 @@ i32 icon_at(isize x, isize y)
     isize top = TOP_BAR_HEIGHT + 18;
     for (u32 index = 0; index < g_icon_count; ++index) {
         if (x >= left - 6 && x < left + ICON_CELL_WIDTH - 10 &&
-            y >= top - 6 && y < top + ICON_CELL_HEIGHT - 10) {
+            y >= top - 6 && y < top + g_icon_cell_height - 10) {
             return static_cast<i32>(index);
         }
-        top += ICON_CELL_HEIGHT;
+        top += g_icon_cell_height;
     }
     return -1;
 }
@@ -1243,10 +2068,14 @@ void paint_window(const Window& window, bool active)
 void start_menu_rect(isize& x, isize& y, isize& width, isize& height)
 {
     const isize item_height = 30;
+    const isize items = static_cast<isize>(WINDOW_COUNT);
     width = 200;
-    height = 4 * item_height + 12 + 10 + item_height;
+    height = items * item_height + 12 + 10 + item_height;
     x = 8;
     y = g_screen_height - TASK_BAR_HEIGHT - height - 4;
+    if (y < TOP_BAR_HEIGHT) {
+        y = TOP_BAR_HEIGHT;
+    }
 }
 
 i32 start_menu_item_at(isize x, isize y)
@@ -1264,16 +2093,17 @@ i32 start_menu_item_at(isize x, isize y)
         return -1;
     }
     const isize item_height = 30;
+    const isize items = static_cast<isize>(WINDOW_COUNT);
     const isize first_y = menu_y + 6;
-    const isize exit_y = menu_y + 6 + 4 * item_height + 10;
-    for (i32 index = 0; index < 4; ++index) {
+    const isize exit_y = menu_y + 6 + items * item_height + 10;
+    for (i32 index = 0; index < items; ++index) {
         const isize top = first_y + static_cast<isize>(index) * item_height;
         if (y >= top && y < top + item_height) {
             return index;
         }
     }
     if (y >= exit_y && y < exit_y + item_height) {
-        return 4;
+        return static_cast<i32>(WINDOW_COUNT);
     }
     // Empty separator area still counts as inside the menu.
     return -2;
@@ -1296,7 +2126,8 @@ void paint_start_menu()
     framebuffer::draw_rect(x, y, static_cast<usize>(width),
                            static_cast<usize>(height), accent_color());
     const isize item_height = 30;
-    for (i32 index = 0; index < 4; ++index) {
+    const isize items = static_cast<isize>(WINDOW_COUNT);
+    for (i32 index = 0; index < items; ++index) {
         const isize top = y + 6 + static_cast<isize>(index) * item_height;
         const App app = static_cast<App>(index);
         framebuffer::fill_rect(x + 8, top + 2, 24, 24, tile_color());
@@ -1307,7 +2138,7 @@ void paint_start_menu()
                                                   APP_ACCENTS[index][2]));
         framebuffer::draw_text(x + 40, top + 7, APP_TITLES[app], text_color());
     }
-    const isize separator_y = y + 6 + 4 * item_height + 4;
+    const isize separator_y = y + 6 + items * item_height + 4;
     framebuffer::fill_rect(x + 10, separator_y, static_cast<usize>(width - 20),
                            1, border_color());
     const isize exit_top = separator_y + 6;
@@ -1462,9 +2293,9 @@ void handle_press()
 
     if (g_start_open) {
         const i32 item = start_menu_item_at(x, y);
-        if (item >= 0 && item < 4) {
+        if (item >= 0 && item < static_cast<i32>(WINDOW_COUNT)) {
             open_app(static_cast<App>(item));
-        } else if (item == 4) {
+        } else if (item == static_cast<i32>(WINDOW_COUNT)) {
             g_exit_requested = true;
         }
         g_start_open = false;
@@ -1557,11 +2388,17 @@ void handle_press()
             }
         }
     } else if (window.app == APP_FILES) {
-        refresh_files();
+        handle_files_click(window, x, y);
     } else if (window.app == APP_NETWORK) {
         refresh_network();
     } else if (window.app == APP_SYSTEM) {
         refresh_system();
+    } else if (window.app == APP_DEVICES) {
+        refresh_devices();
+    } else if (window.app == APP_THREADS) {
+        handle_threads_click(window, x, y);
+    } else if (window.app == APP_PROCESSES) {
+        handle_processes_click(window, x, y);
     }
     repaint();
 }
@@ -1625,15 +2462,22 @@ void run(const BootInfo& boot_info)
     load_desktop_font();
     framebuffer::set_text_font(g_font);
 
-    layout();
-    build_display_lines();
     load_icon_pack();
     create_fallback_icons();
     sort_icons();
+    layout();
+    build_display_lines();
+    g_files_view.path[0] = '\0';
+    g_files_view.page = 0;
+    g_threads_page = 0;
+    g_processes_page = 0;
     refresh_system();
     refresh_files();
     refresh_network();
     refresh_controls();
+    refresh_devices();
+    refresh_threads();
+    refresh_processes();
 
     platform::initialize_pointer(static_cast<u32>(framebuffer::width()),
                                  static_cast<u32>(framebuffer::height()));

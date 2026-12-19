@@ -55,8 +55,9 @@ assets:
 - **Desktop**: shared AMD64/AArch64 compositor with icon pack loading
   (`resource/*.cuic` from `cudesktop.cukm`), Start menu, taskbar clock,
   drag/raise/minimize/maximize/close windows, three clickable themes, and
-  live System/Files/Network/Controls apps.  Desktop fonts load from
-  `Courier.CuFt` or `desktop.ttf` on `/disk1` when present.
+  live System/Files/Network/Controls/Devices/Threads/Processes apps.
+  Desktop fonts load from `Courier.CuFt` or `desktop.ttf` on `/disk1` when
+  present.
 - **CuDv and CuDriver**: the `.cudv` dual-architecture driver package, the
   kernel `drivers` registry, and the optional `cu.driver` standard module.
 - **CuInstaller**: an on-demand CuKM (slot 21, not in the boot bundle).
@@ -745,13 +746,19 @@ a GOP framebuffer used by the desktop, while the shell stays on serial.
 `GUI` (or `Gui`) is a shell meta-command that switches to the CooperOS
 desktop drawn through the shared `gui.cpp` compositor on both architectures.
 The top bar shows the desktop title, active theme, and handoff resolution;
-the taskbar carries a Start menu (System, Files, Network, Controls, Exit to
-CuShell), task buttons, and an uptime clock.  Windows are draggable,
-raisable, minimizable, maximizable, and closable.  The System window reports
-display, pointer, loaded font, console, kernel, and boot ABI; Files lists
-`/disk1`; Network shows device/IP/frame counters; Controls switches between
-Midnight, Dawn, and Forest themes.  Icons come from `cudesktop.cukm`
-(`resource/*.cuic`) with built-in fallback tiles.
+the taskbar carries a Start menu (System, Files, Network, Controls, Devices,
+Threads, Processes, Exit to CuShell), task buttons, and an uptime clock.
+Windows are draggable, raisable, minimizable, maximizable, and closable.  The
+System window reports display, pointer, loaded font, console, kernel, and
+boot ABI; Files is a file manager that browses `/disk1` (click a folder to
+enter it, `[UP] ..` to go up, files show their size, and long directories
+page through `>> Next page`); Network shows device/IP/frame counters;
+Controls switches between Midnight, Dawn, and Forest themes; Devices lists
+block devices with mount state, CuDv driver packages, and the network link;
+Threads lists kernel threads with state, stack size, current marker, and
+paging; Processes lists CuEx processes with thread id, state, and exit code.
+Icons come from `cudesktop.cukm` (`resource/*.cuic`) with built-in fallback
+tiles.
 
 - Mouse: the 8042 auxiliary port streams three-byte packets on IRQ12, and a
   USB HID mouse is polled through UHCI or xHCI. Boot mice send relative

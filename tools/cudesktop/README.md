@@ -2,8 +2,9 @@
 
 `build.py` creates `dist/desktop/cudesktop.cukm`:
 
-- four deterministic `resource/<name>.cuic` archives (System, Files, Network,
-  Controls), each with 32/64/128 PNG and raw `CUIR` RGBA members;
+- seven deterministic `resource/<name>.cuic` archives (System, Files,
+  Network, Controls, Devices, Threads, Processes), each with 32/64/128 PNG
+  and raw `CUIR` RGBA members;
 - an x86_64 CuEx launcher linked by `CuLinker`;
 - an aarch64 CuEx launcher linked by `ld.lld` and converted by `binarycast`;
 - the CuCm container, packed by `cuco.cucm.build_cucm`.

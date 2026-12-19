@@ -55,6 +55,22 @@ CuShell behavior.
 - External `.cucm`/`.cuex`/`.poex` commands resolve case-insensitively and
   pick the CuCm member from the actual file stem.
 
+### Desktop built-in apps
+
+- The shared Cooper desktop now ships seven built-in windows: System,
+  Files, Network, Controls, Devices, Threads, and Processes.
+- Files is a navigable file manager for `/disk1`: it lists folders first,
+  shows file sizes, enters folders on click, goes up through `[UP] ..`,
+  and pages directories that exceed the visible rows.
+- Devices reports block devices with size/writable/boot flags and mount
+  state, CuDv driver packages, and the active network link.
+- Threads lists kernel threads (`#id`, name, state, stack, current and
+  paused markers) with paging; Processes lists CuEx processes with pid,
+  thread id, state, and exit code with paging.
+- `tools/cudesktop/build.py` generates the matching `devices`, `threads`,
+  and `processes` CuIc icon archives; the icon column shrinks its cell
+  height when needed so seven icons fit an 800x600 desktop.
+
 ### CuShell shell dispatch
 
 There are exactly 10 shells (0..9), each with a fixed-capacity queue
